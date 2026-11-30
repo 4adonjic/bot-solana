@@ -93,11 +93,11 @@ export function assessTokenSecurity(
       const extensions = new Set(snapshot.token2022Extensions);
       const knownExtensions = new Set(["transferFeeConfig", "permanentDelegate", "transferHook", "defaultAccountState", "nonTransferable", "confidentialTransferMint"]);
       for (const extension of extensions) {
-        if (!knownExtensions.has(extension)) { riskScore += 15; reasons.push("Unreviewed Token-2022 extension: " + extension); }
+        if (!knownExtensions.has(extension)) { riskScore += 25; reasons.push("Unreviewed Token-2022 extension: " + extension); }
       }
       if (extensions.has("permanentDelegate")) { riskScore += 40; reasons.push("Token-2022 permanent delegate is enabled"); }
       if (extensions.has("transferHook")) { riskScore += 35; reasons.push("Token-2022 transfer hook can execute custom transfer logic"); }
-      if (extensions.has("transferFeeConfig")) { riskScore += 15; reasons.push("Token-2022 transfer fees are configured"); }
+      if (extensions.has("transferFeeConfig")) { riskScore += 25; reasons.push("Token-2022 transfer fees are configured"); }
       if (extensions.has("defaultAccountState")) { riskScore += 35; reasons.push("Token-2022 default account state requires manual review"); }
       if (extensions.has("nonTransferable")) { riskScore += 100; reasons.push("Token-2022 mint is non-transferable"); }
       if (extensions.has("confidentialTransferMint")) { riskScore += 25; reasons.push("Token-2022 confidential transfers are enabled"); }
