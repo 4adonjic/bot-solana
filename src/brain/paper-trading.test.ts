@@ -458,7 +458,7 @@ test("keeps a bounded state snapshot and restores the complete append-only fill 
     }
     const persisted = JSON.parse(await readFile(filePath, "utf8")) as { fills: unknown[] };
     assert.equal(persisted.fills.length, 100);
-    assert.equal((await readFile(journalPath, "utf8")).trim().split("\\n").length, 101);
+    assert.equal((await readFile(journalPath, "utf8")).trim().split("\n").length, 101);
     const restarted = new PaperTradingEngine({ filePath, quoteAssets: [journalAsset], maxPositionPercent: 100, maxPortfolioExposurePercent: 100 });
     await restarted.init();
     assert.equal(restarted.snapshot().fills.length, 101);
