@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -442,4 +442,43 @@ test("bounds the paper trading queue and rejects excess pending trades", async (
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
+});
+
+test("keeps a bounded state snapshot and restores the complete append-only fill history", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "solana-paper-journal-"));
+  const filePath = join(directory, "paper.json");
+  const journalPath = filePath + ".fills.jsonl";
+  const journalAsset = { ...asset, initialBalanceRaw: "1000000", buySizeRaw: "1" };
+  try {
+    const engine = new PaperTradingEngine({ filePath, quoteAssets: [journalAsset], maxPositionPercent: 100, maxPortfolioExposurePercent: 100 });
+    await engine.init();
+    for (let index = 0; index < 101; index++) {
+      const result = await engine.processTrade(sourceTrade("buy", "journal-" + index));
+      assert.equal(result.executed, true);
+    }
+    const persisted = JSON.parse(await readFile(filePath, "utf8")) as { fills: unknown[] };
+    assert.equal(persisted.fills.length, 100);
+    assert.equal((await readFile(journalPath, "utf8")).trim().split("\\n").length, 101);
+    const restarted = new PaperTradingEngine({ filePath, quoteAssets: [journalAsset], maxPositionPercent: 100, maxPortfolioExposurePercent: 100 });
+    await restarted.init();
+    assert.equal(restarted.snapshot().fills.length, 101);
+    assert.equal(restarted.snapshot().balances[quoteMint], "999899");
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test("migrates a legacy Paper Trading snapshot into the append-only journal", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "solana-paper-migration-"));
+  const filePath = join(directory, "paper.json");
+  try {
+    const original = new PaperTradingEngine({ filePath, quoteAssets: [asset] });
+    await original.init();
+    await original.processTrade(sourceTrade("buy", "legacy-fill"));
+    const legacySnapshot = original.snapshot();
+    await writeFile(filePath, JSON.stringify(legacySnapshot), "utf8");
+    const migrated = new PaperTradingEngine({ filePath, quoteAssets: [asset] });
+    await migrated.init();
+    assert.equal(migrated.snapshot().fills.length, 1);
+    assert.match(await readFile(filePath + ".fills.jsonl", "utf8"), /legacy-fill/);
+    assert.equal(migrated.snapshot().balances[quoteMint], "9000");
+  } finally { await rm(directory, { recursive: true, force: true }); }
 });
