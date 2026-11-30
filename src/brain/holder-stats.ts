@@ -1,23 +1,19 @@
 import { Connection, PublicKey } from "@solana/web3.js";
 import type { TokenSecuritySnapshot } from "./security.js";
 
-const TOKEN_PROGRAM_IDS = [
-  "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
-  "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
-] as const;
+const TOKEN_PROGRAM_IDS = {
+  "spl-token": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+  "token-2022": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+} as const;
 
-interface ParsedTokenAccount {
-  account?: {
-    data?: {
-      parsed?: {
-        type?: string;
-        info?: {
-          owner?: unknown;
-          tokenAmount?: { amount?: unknown };
-        };
-      };
-    };
-  };
+// SPL Token and Token-2022 share the same base token-account layout:
+// mint (0..32), owner (32..64), amount (64..72).
+const OWNER_OFFSET_IN_SLICE = 0;
+const AMOUNT_OFFSET_IN_SLICE = 32;
+const HOLDER_SLICE_LENGTH = 40;
+
+interface RawTokenAccount {
+  account?: { data?: unknown };
 }
 
 export interface HolderStats {
@@ -29,12 +25,12 @@ export interface HolderStats {
   programControlledPercent: number;
 }
 
-/** Aggregate token accounts by wallet owner, using raw integer amounts. */
+/** Aggregate raw 40-byte owner+amount slices using exact integer arithmetic. */
 export function calculateHolderStats(
   accounts: readonly unknown[],
   supplyRaw: string,
 ): HolderStats {
-  if (!/^\d+$/.test(supplyRaw) || BigInt(supplyRaw) <= 0n) {
+  if (!/^\\d+$/.test(supplyRaw) || BigInt(supplyRaw) <= 0n) {
     throw new Error("Invalid or zero token supply");
   }
 
@@ -43,20 +39,23 @@ export function calculateHolderStats(
 
   for (const candidate of accounts) {
     if (typeof candidate !== "object" || candidate === null) continue;
-    const account = candidate as ParsedTokenAccount;
-    const info = account.account?.data?.parsed?.info;
-    if (!info || account.account?.data?.parsed?.type !== "account") continue;
-    if (typeof info.owner !== "string" || typeof info.tokenAmount?.amount !== "string") continue;
-    if (!/^\d+$/.test(info.tokenAmount.amount)) continue;
+    const data = (candidate as RawTokenAccount).account?.data;
+    if (!(data instanceof Uint8Array) || data.byteLength !== HOLDER_SLICE_LENGTH) continue;
 
-    const amount = BigInt(info.tokenAmount.amount);
-    if (amount <= 0n) continue;
     let owner: PublicKey;
-    try { owner = new PublicKey(info.owner); } catch { continue; }
+    try {
+      owner = new PublicKey(data.subarray(OWNER_OFFSET_IN_SLICE, AMOUNT_OFFSET_IN_SLICE));
+    } catch {
+      continue;
+    }
+    const amount = Buffer.from(data.subarray(AMOUNT_OFFSET_IN_SLICE)).readBigUInt64LE(0);
+    if (amount <= 0n) continue;
+
     if (!PublicKey.isOnCurve(owner.toBytes())) {
       programControlledRaw += amount;
       continue;
     }
+
     const ownerAddress = owner.toBase58();
     balancesByOwner.set(ownerAddress, (balancesByOwner.get(ownerAddress) ?? 0n) + amount);
   }
@@ -65,10 +64,10 @@ export function calculateHolderStats(
     a > b ? -1 : a < b ? 1 : 0,
   );
   const top10Raw = sortedBalances.slice(0, 10).reduce((sum, amount) => sum + amount, 0n);
-  const top10HolderPercent = Number((top10Raw * 1_000_000n) / BigInt(supplyRaw)) / 10_000;
-
+  const supply = BigInt(supplyRaw);
+  const top10HolderPercent = Number((top10Raw * 1_000_000n) / supply) / 10_000;
   const programControlledPercent =
-    Number((programControlledRaw * 1_000_000n) / BigInt(supplyRaw)) / 10_000;
+    Number((programControlledRaw * 1_000_000n) / supply) / 10_000;
 
   return {
     holderCount: balancesByOwner.size,
@@ -78,31 +77,31 @@ export function calculateHolderStats(
 }
 
 /**
- * Reads all parsed SPL Token and Token-2022 accounts for a mint, then
- * aggregates balances by wallet owner. RPC providers may limit this query;
- * on failure, callers must keep holder metrics unchecked.
+ * Reads only the mint's actual token program and requests the 40 bytes needed
+ * for owner and amount. This avoids scanning both token programs and avoids
+ * returning/parsing the full (potentially extended) account payload.
  */
 export async function fetchHolderStats(
-  connection: Pick<Connection, "getParsedProgramAccounts" | "getTokenSupply">,
+  connection: Pick<Connection, "getProgramAccounts" | "getTokenSupply">,
   mintAddress: string,
+  tokenProgram: keyof typeof TOKEN_PROGRAM_IDS,
 ): Promise<Pick<TokenSecuritySnapshot, "holderCount" | "top10HolderPercent" | "programControlledPercent">> {
   const mint = new PublicKey(mintAddress);
   const supplyResponse = await connection.getTokenSupply(mint, "confirmed");
   const supplyRaw = supplyResponse.value.amount;
 
-  if (!/^\d+$/.test(supplyRaw) || BigInt(supplyRaw) <= 0n) {
+  if (!/^\\d+$/.test(supplyRaw) || BigInt(supplyRaw) <= 0n) {
     throw new Error("Mint supply is unavailable or zero");
   }
 
-  const accountGroups = await Promise.all(
-    TOKEN_PROGRAM_IDS.map((programId) =>
-      connection.getParsedProgramAccounts(new PublicKey(programId), {
-        commitment: "confirmed",
-        filters: [{ memcmp: { offset: 0, bytes: mint.toBase58() } }],
-      }),
-    ),
+  const accounts = await connection.getProgramAccounts(
+    new PublicKey(TOKEN_PROGRAM_IDS[tokenProgram]),
+    {
+      commitment: "confirmed",
+      filters: [{ memcmp: { offset: 0, bytes: mint.toBase58() } }],
+      dataSlice: { offset: 32, length: HOLDER_SLICE_LENGTH },
+    },
   );
 
-  const stats = calculateHolderStats(accountGroups.flat(), supplyRaw);
-  return stats;
+  return calculateHolderStats(accounts, supplyRaw);
 }
