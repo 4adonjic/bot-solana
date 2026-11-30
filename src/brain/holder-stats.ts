@@ -21,8 +21,12 @@ interface ParsedTokenAccount {
 }
 
 export interface HolderStats {
+  /** Distinct on-curve wallet owners; program-derived authorities are reported separately. */
   holderCount: number;
+  /** Top ten wallet owners as a percentage of total mint supply. */
   top10HolderPercent: number;
+  /** Share of supply controlled by off-curve authorities, including pool/vault PDAs. */
+  programControlledPercent: number;
 }
 
 /** Aggregate token accounts by wallet owner, using raw integer amounts. */
@@ -35,6 +39,7 @@ export function calculateHolderStats(
   }
 
   const balancesByOwner = new Map<string, bigint>();
+  let programControlledRaw = 0n;
 
   for (const candidate of accounts) {
     if (typeof candidate !== "object" || candidate === null) continue;
@@ -46,7 +51,14 @@ export function calculateHolderStats(
 
     const amount = BigInt(info.tokenAmount.amount);
     if (amount <= 0n) continue;
-    balancesByOwner.set(info.owner, (balancesByOwner.get(info.owner) ?? 0n) + amount);
+    let owner: PublicKey;
+    try { owner = new PublicKey(info.owner); } catch { continue; }
+    if (!PublicKey.isOnCurve(owner.toBytes())) {
+      programControlledRaw += amount;
+      continue;
+    }
+    const ownerAddress = owner.toBase58();
+    balancesByOwner.set(ownerAddress, (balancesByOwner.get(ownerAddress) ?? 0n) + amount);
   }
 
   const sortedBalances = [...balancesByOwner.values()].sort((a, b) =>
@@ -55,9 +67,13 @@ export function calculateHolderStats(
   const top10Raw = sortedBalances.slice(0, 10).reduce((sum, amount) => sum + amount, 0n);
   const top10HolderPercent = Number((top10Raw * 1_000_000n) / BigInt(supplyRaw)) / 10_000;
 
+  const programControlledPercent =
+    Number((programControlledRaw * 1_000_000n) / BigInt(supplyRaw)) / 10_000;
+
   return {
     holderCount: balancesByOwner.size,
     top10HolderPercent: Math.min(100, top10HolderPercent),
+    programControlledPercent: Math.min(100, programControlledPercent),
   };
 }
 
