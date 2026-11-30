@@ -90,3 +90,15 @@ test("keeps unknown Token-2022 extensions under review", () => {
   assert.equal(result.decision, "review");
   assert.ok(result.reasons.some((reason) => reason.includes("Unreviewed Token-2022 extension")));
 });
+
+test("flags a large share held by program-derived authorities for review", () => {
+  const result = assessTokenSecurity({ ...safeSnapshot, programControlledPercent: 55 });
+  assert.equal(result.decision, "review");
+  assert.ok(result.reasons.some((reason) => reason.includes("Program-derived authorities")));
+});
+
+test("rejects malformed program-controlled supply percentages as missing data", () => {
+  const result = assessTokenSecurity({ ...safeSnapshot, programControlledPercent: 150 });
+  assert.equal(result.decision, "review");
+  assert.ok(result.missingChecks.includes("valid program-controlled supply percentage"));
+});
