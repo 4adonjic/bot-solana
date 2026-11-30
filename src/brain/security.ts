@@ -110,10 +110,10 @@ export function assessTokenSecurity(
     if (!Number.isFinite(snapshot.programControlledPercent) || snapshot.programControlledPercent < 0 || snapshot.programControlledPercent > 100) {
       missingChecks.push("valid program-controlled supply percentage");
     } else if (snapshot.programControlledPercent > 50) {
-      riskScore += 25;
+      riskScore += 35;
       reasons.push("Program-derived authorities control more than 50% of supply");
     } else if (snapshot.programControlledPercent > 30) {
-      riskScore += 10;
+      riskScore += 25;
       reasons.push("Program-derived authorities control more than 30% of supply");
     }
   }
