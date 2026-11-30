@@ -221,6 +221,23 @@ async function auditDataDirectory(directory, now = Date.now()) {
     }
   }
 
+  const paperJournal = await readFileState('paper-trading.json.fills.jsonl', 'jsonl');
+  if (Array.isArray(paperJournal)) {
+    const keys = new Set();
+    for (const { item, line } of paperJournal) {
+      if (!item || typeof item !== 'object' || Array.isArray(item) || typeof item.wallet !== 'string' ||
+        typeof item.sourceSignature !== 'string' || typeof item.mint !== 'string' || !['buy', 'sell'].includes(item.side) ||
+        typeof item.quoteMint !== 'string' || !raw(item.tokenAmountRaw) || !raw(item.quoteAmountRaw) ||
+        !raw(item.feeQuoteRaw) || !Number.isInteger(item.slippageBps) || !validDate(item.observedAt) ||
+        (item.realizedPnlRaw !== undefined && !raw(item.realizedPnlRaw, true))) {
+        add('error', 'paper-trading.json.fills.jsonl', 'Fill invalide ligne ' + line);
+        continue;
+      }
+      const key = JSON.stringify([item.wallet, item.sourceSignature, item.mint]);
+      if (keys.has(key)) add('warning', 'paper-trading.json.fills.jsonl', 'Fill source dupliqué ligne ' + line);
+      keys.add(key);
+    }
+  }
   const watchlist = await readFileState('wallet-watchlist.json', 'json');
   if (watchlist !== null && (!watchlist || watchlist.version !== 1 || !watchlist.wallets ||
     typeof watchlist.wallets !== 'object' || Array.isArray(watchlist.wallets))) add('error', 'wallet-watchlist.json', 'Format de watchlist invalide');
