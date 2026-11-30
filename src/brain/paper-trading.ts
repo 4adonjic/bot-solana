@@ -457,7 +457,7 @@ export class PaperTradingEngine {
     let content = "";
     try { content = await readFile(this.journalPath, "utf8"); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
-    const fills: PaperFill[] = [];
+    const journalFills: PaperFill[] = [];
     const keys = new Set<string>();
     if (content) {
       if (!content.endsWith("\n")) throw new Error("Paper Trading fill journal has an incomplete final line; refusing to alter persisted data");
@@ -469,19 +469,24 @@ export class PaperTradingEngine {
         if (!this.isFill(parsed)) throw new Error("Invalid Paper Trading fill at journal line " + (index + 1));
         const key = JSON.stringify([parsed.wallet, parsed.sourceSignature, parsed.mint]);
         if (keys.has(key)) throw new Error("Duplicate Paper Trading fill in journal at line " + (index + 1));
-        keys.add(key); fills.push(parsed);
+        keys.add(key); journalFills.push(parsed);
       }
     }
     const missing = legacyFills.filter((fill) => !keys.has(JSON.stringify([fill.wallet, fill.sourceSignature, fill.mint])));
-    if (fills.length === 0 && missing.length > 0) {
+    if (missing.length > 0) {
+      const merged: PaperFill[] = [];
+      const mergedKeys = new Set<string>();
+      for (const fill of [...legacyFills, ...journalFills]) {
+        const key = JSON.stringify([fill.wallet, fill.sourceSignature, fill.mint]);
+        if (!mergedKeys.has(key)) { mergedKeys.add(key); merged.push(fill); }
+      }
       const temporaryPath = this.journalPath + ".tmp";
-      await writeFile(temporaryPath, missing.map((fill) => JSON.stringify(fill)).join("\n") + "\n", "utf8");
+      const serialized = merged.map((fill) => JSON.stringify(fill)).join("\n");
+      await writeFile(temporaryPath, serialized ? serialized + "\n" : "", "utf8");
       await rename(temporaryPath, this.journalPath);
-      fills.push(...missing);
-    } else if (missing.length > 0) {
-      for (const fill of missing) { await appendFile(this.journalPath, JSON.stringify(fill) + "\n", "utf8"); fills.push(fill); }
+      return merged;
     }
-    return fills;
+    return journalFills.length > 0 ? journalFills : legacyFills;
   }
 
   private async persist(snapshot: PaperTradingSnapshot): Promise<void> {
