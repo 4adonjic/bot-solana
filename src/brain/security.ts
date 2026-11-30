@@ -11,6 +11,8 @@ export interface TokenSecuritySnapshot {
   top10HolderPercent?: number;
   /** Number of distinct token holders. */
   holderCount?: number;
+  tokenProgram?: "spl-token" | "token-2022";
+  token2022Extensions?: string[];
 }
 
 export interface SecurityAssessment {
@@ -82,6 +84,24 @@ export function assessTokenSecurity(
   } else if (snapshot.top10HolderPercent > LIMITS.elevatedTop10Percent) {
     riskScore += 10;
     reasons.push("Top 10 holders own more than 30% of supply");
+  }
+
+  if (snapshot.tokenProgram === "token-2022") {
+    if (snapshot.token2022Extensions === undefined) {
+      missingChecks.push("Token-2022 mint extensions");
+    } else {
+      const extensions = new Set(snapshot.token2022Extensions);
+      const knownExtensions = new Set(["transferFeeConfig", "permanentDelegate", "transferHook", "defaultAccountState", "nonTransferable", "confidentialTransferMint"]);
+      for (const extension of extensions) {
+        if (!knownExtensions.has(extension)) { riskScore += 25; reasons.push("Unreviewed Token-2022 extension: " + extension); }
+      }
+      if (extensions.has("permanentDelegate")) { riskScore += 40; reasons.push("Token-2022 permanent delegate is enabled"); }
+      if (extensions.has("transferHook")) { riskScore += 35; reasons.push("Token-2022 transfer hook can execute custom transfer logic"); }
+      if (extensions.has("transferFeeConfig")) { riskScore += 25; reasons.push("Token-2022 transfer fees are configured"); }
+      if (extensions.has("defaultAccountState")) { riskScore += 35; reasons.push("Token-2022 default account state requires manual review"); }
+      if (extensions.has("nonTransferable")) { riskScore += 100; reasons.push("Token-2022 mint is non-transferable"); }
+      if (extensions.has("confidentialTransferMint")) { riskScore += 25; reasons.push("Token-2022 confidential transfers are enabled"); }
+    }
   }
 
   if (snapshot.holderCount === undefined) {

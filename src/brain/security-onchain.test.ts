@@ -39,3 +39,17 @@ test("does not treat malformed or non-mint account data as safe", () => {
     { mintAuthority: "active" },
   );
 });
+
+test("extracts Token-2022 extension names without treating missing metadata as empty", () => {
+  const data = { parsed: { type: "mint", info: { mintAuthority: null, freezeAuthority: null, extensions: [
+    { extension: "permanentDelegate", state: { delegate: "Delegate111" } },
+    { extension: "transferFeeConfig", state: {} },
+  ] } } };
+  assert.deepEqual(parseMintAuthorities(data, "token-2022"), {
+    mintAuthority: null, freezeAuthority: null, tokenProgram: "token-2022",
+    token2022Extensions: ["permanentDelegate", "transferFeeConfig"],
+  });
+  assert.deepEqual(parseMintAuthorities({ parsed: { type: "mint", info: { mintAuthority: null, freezeAuthority: null } } }, "token-2022"), {
+    mintAuthority: null, freezeAuthority: null, tokenProgram: "token-2022",
+  });
+});
