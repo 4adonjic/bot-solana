@@ -64,7 +64,7 @@ export class DexRadar {
               const result = this.onTransaction?.(logs.signature, context.slot);
               if (result && typeof result.then === "function") {
                 void result.catch((error: unknown) =>
-                  logger.error({ signature: logs.signature, error }, "Échec du traitement d'une transaction DEX"),
+                  logger.error({ signature: logs.signature, err: error }, "Échec du traitement d'une transaction DEX"),
                 );
               }
             } catch (error: unknown) {
