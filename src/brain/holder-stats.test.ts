@@ -1,30 +1,27 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Keypair, PublicKey } from "@solana/web3.js";
-import { calculateHolderStats } from "./holder-stats.js";
+import { calculateHolderStats, fetchHolderStats } from "./holder-stats.js";
 
-function tokenAccount(owner: string, amount: string): unknown {
-  const seed = new Uint8Array(32).fill(owner.charCodeAt(owner.length - 1));
-  const ownerAddress = Keypair.fromSeed(seed).publicKey.toBase58();
-  return {
-    account: {
-      data: {
-        parsed: {
-          type: "account",
-          info: { owner: ownerAddress, tokenAmount: { amount } },
-        },
-      },
-    },
-  };
+function tokenAccount(owner: PublicKey, amount: bigint): unknown {
+  const data = Buffer.alloc(40);
+  owner.toBuffer().copy(data, 0);
+  data.writeBigUInt64LE(amount, 32);
+  return { account: { data } };
+}
+
+function wallet(label: string): PublicKey {
+  const seed = new Uint8Array(32).fill(label.charCodeAt(label.length - 1));
+  return Keypair.fromSeed(seed).publicKey;
 }
 
 test("aggregates multiple token accounts belonging to the same owner", () => {
   const stats = calculateHolderStats(
     [
-      tokenAccount("wallet-a", "400"),
-      tokenAccount("wallet-a", "100"),
-      tokenAccount("wallet-b", "300"),
-      tokenAccount("wallet-c", "200"),
+      tokenAccount(wallet("wallet-a"), 400n),
+      tokenAccount(wallet("wallet-a"), 100n),
+      tokenAccount(wallet("wallet-b"), 300n),
+      tokenAccount(wallet("wallet-c"), 200n),
     ],
     "1000",
   );
@@ -32,13 +29,13 @@ test("aggregates multiple token accounts belonging to the same owner", () => {
   assert.deepEqual(stats, { holderCount: 3, top10HolderPercent: 100, programControlledPercent: 0 });
 });
 
-test("ignores zero balances and malformed accounts", () => {
+test("ignores zero balances and malformed raw account slices", () => {
   const stats = calculateHolderStats(
     [
-      tokenAccount("wallet-a", "0"),
-      tokenAccount("wallet-b", "250"),
-      { account: { data: { parsed: { type: "mint", info: {} } } } },
-      tokenAccount("wallet-c", "not-a-number"),
+      tokenAccount(wallet("wallet-a"), 0n),
+      tokenAccount(wallet("wallet-b"), 250n),
+      { account: { data: Buffer.from([1, 2, 3]) } },
+      { account: { data: "not-binary-data" } },
     ],
     "1000",
   );
@@ -51,18 +48,43 @@ test("rejects invalid or zero supply", () => {
   assert.throws(() => calculateHolderStats([], "bad"), /supply/i);
 });
 
-
 test("separates off-curve program authorities from wallet holder concentration", () => {
   const [poolAuthority] = PublicKey.findProgramAddressSync(
     [Buffer.from("pool-authority")],
     new PublicKey("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"),
   );
   const stats = calculateHolderStats([
-    tokenAccount("wallet-a", "400"),
-    tokenAccount("wallet-b", "300"),
-    { account: { data: { parsed: { type: "account", info: { owner: poolAuthority.toBase58(), tokenAmount: { amount: "300" } } } } } },
+    tokenAccount(wallet("wallet-a"), 400n),
+    tokenAccount(wallet("wallet-b"), 300n),
+    tokenAccount(poolAuthority, 300n),
   ], "1000");
   assert.equal(stats.holderCount, 2);
   assert.equal(stats.top10HolderPercent, 70);
   assert.equal(stats.programControlledPercent, 30);
+});
+
+test("queries only the requested token program and slices the owner and amount bytes", async () => {
+  const calls: Array<{ programId: string; config: unknown }> = [];
+  const connection = {
+    getTokenSupply: async () => ({ value: { amount: "1000" } }),
+    getProgramAccounts: async (programId: PublicKey, config: unknown) => {
+      calls.push({ programId: programId.toBase58(), config });
+      return [tokenAccount(wallet("wallet-a"), 1000n)];
+    },
+  } as unknown as Parameters<typeof fetchHolderStats>[0];
+
+  const stats = await fetchHolderStats(
+    connection,
+    "So11111111111111111111111111111111111111112",
+    "token-2022",
+  );
+
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].programId, "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb");
+  assert.deepEqual(calls[0].config, {
+    commitment: "confirmed",
+    filters: [{ memcmp: { offset: 0, bytes: "So11111111111111111111111111111111111111112" } }],
+    dataSlice: { offset: 32, length: 40 },
+  });
+  assert.equal(stats.holderCount, 1);
 });
