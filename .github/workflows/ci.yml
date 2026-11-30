@@ -23,11 +23,21 @@ jobs:
           cache: npm
       - name: Install bot dependencies
         run: npm ci
+      - name: Report backend dependency vulnerabilities (production)
+        run: npm audit --omit=dev
+        continue-on-error: true
+      - name: Report backend dependency vulnerabilities (all)
+        run: npm audit
+        continue-on-error: true
       - name: Decoder unit tests
         run: npm test
       - name: Install GUI dependencies
         working-directory: interface graphique/bot-gui
         run: npm install
+      - name: Report desktop dependency vulnerabilities
+        working-directory: interface graphique/bot-gui
+        run: npm audit
+        continue-on-error: true
       - name: GUI data adapter tests
         working-directory: interface graphique/bot-gui
         run: npm test
