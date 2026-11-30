@@ -85,7 +85,7 @@ export function calculateHolderStats(
 export async function fetchHolderStats(
   connection: Pick<Connection, "getParsedProgramAccounts" | "getTokenSupply">,
   mintAddress: string,
-): Promise<Pick<TokenSecuritySnapshot, "holderCount" | "top10HolderPercent">> {
+): Promise<Pick<TokenSecuritySnapshot, "holderCount" | "top10HolderPercent" | "programControlledPercent">> {
   const mint = new PublicKey(mintAddress);
   const supplyResponse = await connection.getTokenSupply(mint, "confirmed");
   const supplyRaw = supplyResponse.value.amount;
