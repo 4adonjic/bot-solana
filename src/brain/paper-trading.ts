@@ -1,4 +1,4 @@
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import type { PerformanceTrade } from "./wallet-performance.js";
 
@@ -79,6 +79,8 @@ const DEFAULT_ASSETS: readonly PaperQuoteAsset[] = [
  */
 export class PaperTradingEngine {
   private readonly filePath: string;
+  private readonly journalPath: string;
+  private persistenceFailed = false;
   private readonly assets: Map<string, PaperQuoteAsset>;
   private readonly slippageBps: number;
   private readonly minSlippageBps: number;
@@ -99,6 +101,7 @@ export class PaperTradingEngine {
 
   constructor(options: PaperTradingOptions = {}) {
     this.filePath = options.filePath ?? DEFAULT_FILE_PATH;
+    this.journalPath = this.filePath + ".fills.jsonl";
     const assets = options.quoteAssets ?? DEFAULT_ASSETS;
     this.assets = new Map(assets.map((asset) => [asset.mint, asset]));
     this.slippageBps = options.slippageBps ?? 50;
@@ -190,6 +193,7 @@ export class PaperTradingEngine {
       throw new Error("Invalid JSON in paper trading state");
     }
     if (!this.isSnapshot(parsed)) throw new Error("Invalid paper trading state");
+    parsed.fills = await this.loadJournal(parsed.fills);
     for (const asset of this.assets.values()) {
       if (parsed.balances[asset.mint] === undefined) {
         throw new Error(`Paper trading state is missing quote balance ${asset.mint}`);
@@ -201,11 +205,13 @@ export class PaperTradingEngine {
       }
     }
     this.state = parsed;
+    await this.persist(this.state);
     this.initialized = true;
   }
 
   async processTrade(trade: PerformanceTrade): Promise<PaperTradeResult> {
     this.assertInitialized();
+    if (this.persistenceFailed) return { executed: false, reason: "paper_persistence_failed_restart_required" };
     if (this.pendingTrades >= this.maxQueuedTrades) {
       return { executed: false, reason: "paper_queue_full" };
     }
@@ -414,7 +420,13 @@ export class PaperTradingEngine {
       positions,
       fills: [...this.state.fills, fill],
     };
-    await this.persist(nextState);
+    try {
+      await this.persist(nextState);
+      await appendFile(this.journalPath, JSON.stringify(fill) + "\n", "utf8");
+    } catch (error) {
+      this.persistenceFailed = true;
+      throw error;
+    }
     this.state = nextState;
     return {
       executed: true,
@@ -441,10 +453,53 @@ export class PaperTradingEngine {
     return this.minSlippageBps + (hash % (this.maxSlippageBps - this.minSlippageBps + 1));
   }
 
+  private async loadJournal(legacyFills: PaperFill[]): Promise<PaperFill[]> {
+    let content = "";
+    try { content = await readFile(this.journalPath, "utf8"); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+    const fills: PaperFill[] = [];
+    const keys = new Set<string>();
+    if (content) {
+      if (!content.endsWith("\n")) throw new Error("Paper Trading fill journal has an incomplete final line; refusing to alter persisted data");
+      const lines = content.split("\n");
+      for (let index = 0; index < lines.length - 1; index++) {
+        let parsed: unknown;
+        try { parsed = JSON.parse(lines[index]!); }
+        catch { throw new Error("Invalid JSON in Paper Trading fill journal at line " + (index + 1)); }
+        if (!this.isFill(parsed)) throw new Error("Invalid Paper Trading fill at journal line " + (index + 1));
+        const key = JSON.stringify([parsed.wallet, parsed.sourceSignature, parsed.mint]);
+        if (keys.has(key)) throw new Error("Duplicate Paper Trading fill in journal at line " + (index + 1));
+        keys.add(key); fills.push(parsed);
+      }
+    }
+    const missing = legacyFills.filter((fill) => !keys.has(JSON.stringify([fill.wallet, fill.sourceSignature, fill.mint])));
+    if (fills.length === 0 && missing.length > 0) {
+      const temporaryPath = this.journalPath + ".tmp";
+      await writeFile(temporaryPath, missing.map((fill) => JSON.stringify(fill)).join("\n") + "\n", "utf8");
+      await rename(temporaryPath, this.journalPath);
+      fills.push(...missing);
+    } else if (missing.length > 0) {
+      for (const fill of missing) { await appendFile(this.journalPath, JSON.stringify(fill) + "\n", "utf8"); fills.push(fill); }
+    }
+    return fills;
+  }
+
   private async persist(snapshot: PaperTradingSnapshot): Promise<void> {
     const temporaryPath = `${this.filePath}.tmp`;
-    await writeFile(temporaryPath, `${JSON.stringify(snapshot, null, 2)}\n`, "utf8");
+    const boundedSnapshot: PaperTradingSnapshot = { ...snapshot, fills: snapshot.fills.slice(-100) };
+    await writeFile(temporaryPath, `${JSON.stringify(boundedSnapshot, null, 2)}\n`, "utf8");
     await rename(temporaryPath, this.filePath);
+  }
+
+  private isFill(value: unknown): value is PaperFill {
+    if (typeof value !== "object" || value === null) return false;
+    const fill = value as Partial<PaperFill>;
+    return typeof fill.wallet === "string" && typeof fill.sourceSignature === "string" && typeof fill.mint === "string" &&
+      (fill.side === "buy" || fill.side === "sell") && typeof fill.quoteMint === "string" && Number.isInteger(fill.quoteDecimals) &&
+      typeof fill.tokenAmountRaw === "string" && /^\\d+$/.test(fill.tokenAmountRaw) &&
+      typeof fill.quoteAmountRaw === "string" && /^\\d+$/.test(fill.quoteAmountRaw) &&
+      typeof fill.feeQuoteRaw === "string" && /^\\d+$/.test(fill.feeQuoteRaw) && Number.isInteger(fill.slippageBps) &&
+      typeof fill.observedAt === "string" && (fill.realizedPnlRaw === undefined || (typeof fill.realizedPnlRaw === "string" && /^-?\\d+$/.test(fill.realizedPnlRaw)));
   }
 
   private isSnapshot(value: unknown): value is PaperTradingSnapshot {
