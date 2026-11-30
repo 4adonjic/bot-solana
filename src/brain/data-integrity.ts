@@ -193,5 +193,37 @@ export async function auditDataDirectory(dataDirectory = "data", now = Date.now(
     }
   }
 
+  const paperJournalPath = join(dataDirectory, "paper-trading.json.fills.jsonl");
+  try {
+    const content = await readFile(paperJournalPath, "utf8");
+    checkedFiles++;
+    if (content && !content.endsWith("\\n")) {
+      add(findings, "error", "paper-trading.json.fills.jsonl", "Journal Paper Trading avec dernière ligne incomplète");
+    } else {
+      const seen = new Set<string>();
+      const lines = content.split("\\n");
+      for (let index = 0; index < lines.length - 1; index++) {
+        let fill: unknown;
+        try { fill = JSON.parse(lines[index]!); }
+        catch { add(findings, "error", "paper-trading.json.fills.jsonl", "JSON invalide à la ligne " + (index + 1)); continue; }
+        if (!isRecord(fill) || typeof fill.wallet !== "string" || typeof fill.sourceSignature !== "string" ||
+          typeof fill.mint !== "string" || (fill.side !== "buy" && fill.side !== "sell") ||
+          typeof fill.quoteMint !== "string" || !isRawInteger(fill.tokenAmountRaw) ||
+          !isRawInteger(fill.quoteAmountRaw) || !isRawInteger(fill.feeQuoteRaw) ||
+          !Number.isInteger(fill.slippageBps) || !validDate(fill.observedAt, now) ||
+          (fill.realizedPnlRaw !== undefined && !isRawInteger(fill.realizedPnlRaw, true))) {
+          add(findings, "error", "paper-trading.json.fills.jsonl", "Fill invalide à la ligne " + (index + 1));
+          continue;
+        }
+        const key = JSON.stringify([fill.wallet, fill.sourceSignature, fill.mint]);
+        if (seen.has(key)) add(findings, "warning", "paper-trading.json.fills.jsonl", "Fill source dupliqué");
+        seen.add(key);
+      }
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      add(findings, "error", "paper-trading.json.fills.jsonl", "Lecture impossible: " + String(error));
+    }
+  }
   return { checkedFiles, findings };
 }

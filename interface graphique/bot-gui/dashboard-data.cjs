@@ -77,12 +77,13 @@ function summarizePaperFills(fills) {
 }
 
 async function loadDashboardSnapshot(directory) {
-  const [candidateData, watchlistData, paperData, rankingData, trades] = await Promise.all([
+  const [candidateData, watchlistData, paperData, rankingData, trades, journalFills] = await Promise.all([
     readJson(path.join(directory, 'wallet-candidates.json'), { version: 1, wallets: {} }),
     readJson(path.join(directory, 'wallet-watchlist.json'), { version: 1, wallets: {} }),
     readJson(path.join(directory, 'paper-trading.json'), null),
     readJson(path.join(directory, 'wallet-rankings.json'), { version: 1, wallets: [] }),
     readJsonLines(path.join(directory, 'wallet-trades.jsonl')),
+    readJsonLines(path.join(directory, 'paper-trading.json.fills.jsonl')),
   ]);
   const candidates = candidateData && candidateData.version === 1 && candidateData.wallets && typeof candidateData.wallets === 'object'
     ? Object.values(candidateData.wallets) : [];
@@ -90,7 +91,7 @@ async function loadDashboardSnapshot(directory) {
     ? Object.values(watchlistData.wallets) : [];
   const rankings = rankingData && rankingData.version === 1 && Array.isArray(rankingData.wallets) ? rankingData.wallets : [];
   const paper = paperData && paperData.version === 1 && paperData.balances && Array.isArray(paperData.positions) && Array.isArray(paperData.fills)
-    ? paperData : null;
+    ? { ...paperData, fills: journalFills.length > 0 ? journalFills : paperData.fills } : null;
   const paperPerformance = paper ? summarizePaperFills(paper.fills) : null;
   return {
     generatedAt: new Date().toISOString(), dataDirectory: directory,
@@ -220,6 +221,23 @@ async function auditDataDirectory(directory, now = Date.now()) {
     }
   }
 
+  const paperJournal = await readFileState('paper-trading.json.fills.jsonl', 'jsonl');
+  if (Array.isArray(paperJournal)) {
+    const keys = new Set();
+    for (const { item, line } of paperJournal) {
+      if (!item || typeof item !== 'object' || Array.isArray(item) || typeof item.wallet !== 'string' ||
+        typeof item.sourceSignature !== 'string' || typeof item.mint !== 'string' || !['buy', 'sell'].includes(item.side) ||
+        typeof item.quoteMint !== 'string' || !raw(item.tokenAmountRaw) || !raw(item.quoteAmountRaw) ||
+        !raw(item.feeQuoteRaw) || !Number.isInteger(item.slippageBps) || !validDate(item.observedAt) ||
+        (item.realizedPnlRaw !== undefined && !raw(item.realizedPnlRaw, true))) {
+        add('error', 'paper-trading.json.fills.jsonl', 'Fill invalide ligne ' + line);
+        continue;
+      }
+      const key = JSON.stringify([item.wallet, item.sourceSignature, item.mint]);
+      if (keys.has(key)) add('warning', 'paper-trading.json.fills.jsonl', 'Fill source dupliqué ligne ' + line);
+      keys.add(key);
+    }
+  }
   const watchlist = await readFileState('wallet-watchlist.json', 'json');
   if (watchlist !== null && (!watchlist || watchlist.version !== 1 || !watchlist.wallets ||
     typeof watchlist.wallets !== 'object' || Array.isArray(watchlist.wallets))) add('error', 'wallet-watchlist.json', 'Format de watchlist invalide');
