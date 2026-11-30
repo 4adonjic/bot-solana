@@ -28,6 +28,7 @@ export interface PaperTradingOptions {
   quoteProvider?: PaperQuoteProvider;
   feeBps?: number;
   maxFills?: number;
+  maxQueuedTrades?: number;
 }
 
 export interface PaperPosition {
@@ -90,6 +91,8 @@ export class PaperTradingEngine {
   private readonly quoteProvider: PaperQuoteProvider | undefined;
   private readonly feeBps: number;
   private readonly maxFills: number;
+  private readonly maxQueuedTrades: number;
+  private pendingTrades = 0;
   private state: PaperTradingSnapshot;
   private initialized = false;
   private queue: Promise<void> = Promise.resolve();
@@ -109,6 +112,7 @@ export class PaperTradingEngine {
     this.quoteProvider = options.quoteProvider;
     this.feeBps = options.feeBps ?? 10;
     this.maxFills = options.maxFills ?? 100_000;
+    this.maxQueuedTrades = options.maxQueuedTrades ?? 100;
 
     if (this.assets.size !== assets.length || this.assets.size === 0) {
       throw new Error("Paper quote assets must be non-empty and unique");
@@ -153,6 +157,9 @@ export class PaperTradingEngine {
     }
     if (!Number.isSafeInteger(this.maxFills) || this.maxFills < 1) {
       throw new Error("maxFills must be a positive safe integer");
+    }
+    if (!Number.isSafeInteger(this.maxQueuedTrades) || this.maxQueuedTrades < 1) {
+      throw new Error("maxQueuedTrades must be a positive safe integer");
     }
 
     this.state = {
@@ -199,9 +206,17 @@ export class PaperTradingEngine {
 
   async processTrade(trade: PerformanceTrade): Promise<PaperTradeResult> {
     this.assertInitialized();
+    if (this.pendingTrades >= this.maxQueuedTrades) {
+      return { executed: false, reason: "paper_queue_full" };
+    }
+    this.pendingTrades += 1;
     const queued = this.queue.then(() => this.applyTrade(trade));
     this.queue = queued.then(() => undefined, () => undefined);
-    return queued;
+    try {
+      return await queued;
+    } finally {
+      this.pendingTrades -= 1;
+    }
   }
 
   snapshot(): PaperTradingSnapshot {
