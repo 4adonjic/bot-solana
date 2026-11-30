@@ -20,6 +20,8 @@ import { PaperTradingEngine } from "./brain/paper-trading.js";
 import { JupiterQuoteProvider } from "./brain/jupiter-quote-provider.js";
 import { auditDataDirectory } from "./brain/data-integrity.js";
 
+const activeIntervals: NodeJS.Timeout[] = [];
+
 async function main(): Promise<void> {
   const connection = new Connection(config.rpcHttpUrl, { commitment: "confirmed", fetch: rateLimitedRpcFetch });
   const analyzeLimitedSecurity = createConcurrencyLimiter(
@@ -34,7 +36,7 @@ async function main(): Promise<void> {
 
   const version = await connection.getVersion();
   logger.info(
-    { rpcUrl: config.rpcHttpUrl, targetWallets: config.targetWallets, version },
+    { rpcHostname: new URL(config.rpcHttpUrl).hostname, targetWallets: config.targetWallets, version },
     "Connexion RPC etablie - Module 1 initialise",
   );
 
@@ -149,7 +151,7 @@ async function main(): Promise<void> {
         for (const wallet of wallets) manualPaperWallets.add(wallet);
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-          logger.warn({ error }, 'Impossible de recharger les wallets Paper Trading manuels');
+          logger.warn({ err: error }, 'Impossible de recharger les wallets Paper Trading manuels');
         }
       }
     };
@@ -157,6 +159,7 @@ async function main(): Promise<void> {
       await paperEngine.init();
       await refreshManualPaperWallets();
       const manualWalletRefreshInterval = setInterval(() => void refreshManualPaperWallets(), 2_000);
+      activeIntervals.push(manualWalletRefreshInterval);
       manualWalletRefreshInterval.unref();
       const paperSnapshot = paperEngine.snapshot();
       logger.warn(
@@ -216,7 +219,7 @@ async function main(): Promise<void> {
     );
       });
       rankingRefreshQueue = refresh.catch((error: unknown) => {
-        logger.error({ error }, "Échec du recalcul périodique du classement des wallets");
+        logger.error({ err: error }, "Échec du recalcul périodique du classement des wallets");
       });
       return refresh;
     };
@@ -233,11 +236,12 @@ async function main(): Promise<void> {
           if (result.tradesInserted > 0) await refreshWalletRanking();
         }
       } catch (error) {
-        logger.warn({ error }, "Échec d’un lot de backfill historique; reprise au prochain cycle");
+        logger.warn({ err: error }, "Échec d’un lot de backfill historique; reprise au prochain cycle");
       }
     };
     void runHistoryBackfill();
     const historyBackfillInterval = setInterval(() => void runHistoryBackfill(), 15_000);
+    activeIntervals.push(historyBackfillInterval);
     historyBackfillInterval.unref();
 
     // Reassess the full rolling 14-day window even during quiet periods.
@@ -246,10 +250,11 @@ async function main(): Promise<void> {
     const WALLET_REASSESSMENT_INTERVAL_MS = 5 * 60_000;
     const walletReassessmentInterval = setInterval(() => {
       void refreshWalletRanking().catch((error: unknown) => {
-        logger.error({ error }, "Échec de la réévaluation périodique des wallets");
+        logger.error({ err: error }, "Échec de la réévaluation périodique des wallets");
       });
     }, WALLET_REASSESSMENT_INTERVAL_MS);
     walletReassessmentInterval.unref();
+    activeIntervals.push(walletReassessmentInterval);
     let newTradesSinceRanking = 0;
     const rankingRefreshInterval = 100;
     // Keep discovery below the shared Helius HTTP RPC budget. DEX logs can
@@ -277,6 +282,7 @@ async function main(): Promise<void> {
       logger.info(snapshot, "Statistiques du flux DEX (intervalle de 15 secondes)");
     }, 15_000);
     dexStatsInterval.unref();
+    activeIntervals.push(dexStatsInterval);
 
     defaultDexRadar.setOnTransaction(async (signature, slot) => {
       dexStats.eventsReceived += 1;
@@ -431,7 +437,7 @@ async function main(): Promise<void> {
           );
         } catch (error) {
           logger.error(
-            { wallet: candidate.wallet, signature, error },
+            { wallet: candidate.wallet, signature, err: error },
             "Impossible d'enregistrer le wallet candidat",
           );
         }
@@ -446,7 +452,30 @@ async function main(): Promise<void> {
   }
 }
 
+let shutdownPromise: Promise<void> | undefined;
+
+async function shutdown(signal: string): Promise<void> {
+  if (shutdownPromise) return shutdownPromise;
+  shutdownPromise = (async () => {
+    logger.info({ signal }, "Arrêt propre du bot demandé");
+    for (const interval of activeIntervals) clearInterval(interval);
+    activeIntervals.length = 0;
+    const results = await Promise.allSettled([defaultRadar.stop(), defaultDexRadar.stop()]);
+    const failures = results.filter((result) => result.status === "rejected");
+    if (failures.length > 0) logger.error({ failures: failures.length }, "Certaines ressources n'ont pas pu être arrêtées proprement");
+    logger.info("Arrêt du bot terminé");
+  })();
+  return shutdownPromise;
+}
+
+process.once("SIGINT", () => {
+  void shutdown("SIGINT").finally(() => { process.exitCode = 0; });
+});
+process.once("SIGTERM", () => {
+  void shutdown("SIGTERM").finally(() => { process.exitCode = 0; });
+});
+
 main().catch((error: unknown) => {
-  logger.error({ error }, "Erreur fatale au demarrage");
-  process.exit(1);
+  logger.error({ err: error }, "Erreur fatale au demarrage");
+  void shutdown("startup failure").finally(() => { process.exitCode = 1; });
 });
