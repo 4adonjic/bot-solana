@@ -80,6 +80,7 @@ test("queries only the requested token program and slices the owner and amount b
   );
 
   assert.equal(calls.length, 1);
+  assert.ok(calls[0]);
   assert.equal(calls[0].programId, "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb");
   assert.deepEqual(calls[0].config, {
     commitment: "confirmed",
