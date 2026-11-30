@@ -476,7 +476,7 @@ export class PaperTradingEngine {
     if (missing.length > 0) {
       const merged: PaperFill[] = [];
       const mergedKeys = new Set<string>();
-      for (const fill of [...legacyFills, ...journalFills]) {
+      for (const fill of [...journalFills, ...missing]) {
         const key = JSON.stringify([fill.wallet, fill.sourceSignature, fill.mint]);
         if (!mergedKeys.has(key)) { mergedKeys.add(key); merged.push(fill); }
       }
@@ -501,10 +501,10 @@ export class PaperTradingEngine {
     const fill = value as Partial<PaperFill>;
     return typeof fill.wallet === "string" && typeof fill.sourceSignature === "string" && typeof fill.mint === "string" &&
       (fill.side === "buy" || fill.side === "sell") && typeof fill.quoteMint === "string" && Number.isInteger(fill.quoteDecimals) &&
-      typeof fill.tokenAmountRaw === "string" && /^\\d+$/.test(fill.tokenAmountRaw) &&
-      typeof fill.quoteAmountRaw === "string" && /^\\d+$/.test(fill.quoteAmountRaw) &&
-      typeof fill.feeQuoteRaw === "string" && /^\\d+$/.test(fill.feeQuoteRaw) && Number.isInteger(fill.slippageBps) &&
-      typeof fill.observedAt === "string" && (fill.realizedPnlRaw === undefined || (typeof fill.realizedPnlRaw === "string" && /^-?\\d+$/.test(fill.realizedPnlRaw)));
+      typeof fill.tokenAmountRaw === "string" && /^\d+$/.test(fill.tokenAmountRaw) &&
+      typeof fill.quoteAmountRaw === "string" && /^\d+$/.test(fill.quoteAmountRaw) &&
+      typeof fill.feeQuoteRaw === "string" && /^\d+$/.test(fill.feeQuoteRaw) && Number.isInteger(fill.slippageBps) &&
+      typeof fill.observedAt === "string" && (fill.realizedPnlRaw === undefined || (typeof fill.realizedPnlRaw === "string" && /^-?\d+$/.test(fill.realizedPnlRaw)));
   }
 
   private isSnapshot(value: unknown): value is PaperTradingSnapshot {
