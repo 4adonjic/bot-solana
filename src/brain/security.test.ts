@@ -66,3 +66,27 @@ test("caps the risk score at 100", () => {
   assert.equal(result.riskScore, 100);
   assert.equal(result.decision, "reject");
 });
+
+test("requires parsed Token-2022 extension metadata before allowing a token", () => {
+  const result = assessTokenSecurity({ ...safeSnapshot, tokenProgram: "token-2022" });
+  assert.equal(result.decision, "review");
+  assert.ok(result.missingChecks.includes("Token-2022 mint extensions"));
+});
+
+test("flags Token-2022 permanent delegates and transfer hooks for review", () => {
+  const result = assessTokenSecurity({ ...safeSnapshot, tokenProgram: "token-2022", token2022Extensions: ["permanentDelegate", "transferHook"] });
+  assert.equal(result.decision, "reject");
+  assert.ok(result.reasons.some((reason) => reason.includes("permanent delegate")));
+  assert.ok(result.reasons.some((reason) => reason.includes("transfer hook")));
+});
+
+test("rejects non-transferable Token-2022 mints", () => {
+  const result = assessTokenSecurity({ ...safeSnapshot, tokenProgram: "token-2022", token2022Extensions: ["nonTransferable"] });
+  assert.equal(result.decision, "reject");
+});
+
+test("keeps unknown Token-2022 extensions under review", () => {
+  const result = assessTokenSecurity({ ...safeSnapshot, tokenProgram: "token-2022", token2022Extensions: ["futureUnknownExtension"] });
+  assert.equal(result.decision, "review");
+  assert.ok(result.reasons.some((reason) => reason.includes("Unreviewed Token-2022 extension")));
+});
