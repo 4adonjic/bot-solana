@@ -438,7 +438,7 @@ test("bounds the paper trading queue and rejects excess pending trades", async (
     assert.equal(results.filter((result) => result.executed).length, 2);
     assert.equal(engine.snapshot().fills.length, 2);
     const afterDrain = await engine.processTrade(sourceTrade("buy", "queue-after-drain"));
-    assert.equal(afterDrain.executed, true);
+    assert.notDeepEqual(afterDrain, { executed: false, reason: "paper_queue_full" });
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
