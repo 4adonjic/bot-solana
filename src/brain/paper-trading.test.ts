@@ -483,3 +483,49 @@ test("migrates a legacy Paper Trading snapshot into the append-only journal", as
     assert.equal(migrated.snapshot().balances[quoteMint], "9000");
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
+
+test("blocks new buys on open liquidation losses while allowing exits", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "solana-paper-open-loss-"));
+  try {
+    let exitQuote = "400";
+    const filePath = join(directory, "paper.json");
+    const options: PaperTradingOptions = {
+      filePath, quoteAssets: [asset], copyDelayMs: 0, slippageBps: 0, feeBps: 0,
+      quoteProvider: async (inputMint) => ({
+        outAmountRaw: inputMint === quoteMint ? "1000" : exitQuote,
+        priceImpactPct: "0.01",
+      }),
+    };
+    const engine = new PaperTradingEngine(options);
+    await engine.init();
+    assert.equal((await engine.processTrade(sourceTrade("buy", "open-loss-first"))).executed, true);
+    const restarted = new PaperTradingEngine(options);
+    await restarted.init();
+    assert.deepEqual(await restarted.processTrade(sourceTrade("buy", "open-loss-blocked")), {
+      executed: false, reason: "daily_loss_limit_including_open_positions",
+    });
+    exitQuote = "900";
+    assert.equal((await restarted.processTrade(sourceTrade("buy", "open-loss-recovered"))).executed, true);
+    exitQuote = "400";
+    assert.equal((await restarted.processTrade(sourceTrade("sell", "open-loss-exit", {
+      tokenBalanceBeforeRaw: "100", tokenBalanceAfterRaw: "0",
+    }))).executed, true);
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test("blocks entries when open positions cannot be valued", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "solana-paper-missing-mark-"));
+  try {
+    const engine = new PaperTradingEngine({
+      filePath: join(directory, "paper.json"), quoteAssets: [asset], copyDelayMs: 0,
+      quoteProvider: async (inputMint) => inputMint === quoteMint
+        ? { outAmountRaw: "1000", priceImpactPct: "0.01" } : null,
+    });
+    await engine.init();
+    assert.equal((await engine.processTrade(sourceTrade("buy", "missing-mark-first"))).executed, true);
+    assert.deepEqual(await engine.processTrade(sourceTrade("buy", "missing-mark-next")), {
+      executed: false, reason: "open_position_valuation_unavailable",
+    });
+    assert.equal(engine.snapshot().fills.length, 1);
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
