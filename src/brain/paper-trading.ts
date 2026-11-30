@@ -340,6 +340,27 @@ export class PaperTradingEngine {
         tokenAmount = (marketSpend * sourceTokens * BigInt(10_000 - slippageBps)) / (sourceQuote * 10_000n);
       }
       if (tokenAmount <= 0n) return { executed: false, reason: "simulated_token_amount_rounds_to_zero" };
+      // A reverse quote is a read-only route check, not proof of executable transfer.
+      if (this.quoteProvider) {
+        try {
+          const reverse = await this.quoteProvider(trade.mint, asset.mint, tokenAmount.toString());
+          if (!reverse || !/^[0-9]+$/.test(reverse.outAmountRaw) || BigInt(reverse.outAmountRaw) <= 0n) {
+            return { executed: false, reason: "reverse_quote_unavailable" };
+          }
+          const impact = this.parsePriceImpactPercent(reverse.priceImpactPct);
+          if (impact === null || impact > this.maxPriceImpactPercent) {
+            return { executed: false, reason: "reverse_quote_invalid_price_impact" };
+          }
+          const gross = BigInt(reverse.outAmountRaw) * BigInt(10_000 - this.maxSlippageBps) / 10_000n;
+          const net = gross - gross * BigInt(this.feeBps) / 10_000n;
+          // Refuse entries with more than 20% estimated round-trip loss.
+          if (net * 100n < budget * 80n) {
+            return { executed: false, reason: "reverse_quote_excessive_round_trip_loss" };
+          }
+        } catch {
+          return { executed: false, reason: "reverse_quote_unavailable" };
+        }
+      }
       quoteAmount = budget;
       balances[asset.mint] = (currentBalance - budget).toString();
 
