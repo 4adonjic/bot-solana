@@ -266,6 +266,18 @@ export class PaperTradingEngine {
       if (dailyRealizedPnl <= -dailyLossLimit) {
         return { executed: false, reason: "daily_loss_limit_reached" };
       }
+      // In market-quote mode, include negative open-position PnL at estimated
+      // liquidation value. Do not let unrealized gains offset realized losses.
+      // This is a conservative exposure guard, not a midnight-to-now equity return.
+      if (this.quoteProvider) {
+        const openLoss = await this.estimateOpenLoss(asset.mint);
+        if (openLoss === null) {
+          return { executed: false, reason: "open_position_valuation_unavailable" };
+        }
+        if (dailyRealizedPnl - openLoss <= -dailyLossLimit) {
+          return { executed: false, reason: "daily_loss_limit_including_open_positions" };
+        }
+      }
     }
 
     const balances = { ...this.state.balances };
@@ -434,6 +446,39 @@ export class PaperTradingEngine {
       balanceRaw: balances[asset.mint] ?? "0",
       position: nextPosition,
     };
+  }
+
+  /** Aggregate by mint so liquidity is evaluated for the combined holding. */
+  private async estimateOpenLoss(quoteMint: string): Promise<bigint | null> {
+    const provider = this.quoteProvider;
+    if (!provider) return null;
+    const groups = new Map<string, { tokens: bigint; cost: bigint }>();
+    for (const position of this.state.positions) {
+      if (position.quoteMint !== quoteMint) continue;
+      const group = groups.get(position.mint) ?? { tokens: 0n, cost: 0n };
+      group.tokens += BigInt(position.tokenAmountRaw);
+      group.cost += BigInt(position.costBasisRaw);
+      groups.set(position.mint, group);
+    }
+    // Bound the extra quote workload per attempted buy. Missing valuations
+    // must block entries rather than be treated as zero loss.
+    if (groups.size > 20) return null;
+    let loss = 0n;
+    for (const [mint, group] of groups) {
+      if (group.tokens <= 0n) return null;
+      try {
+        const quote = await provider(mint, quoteMint, group.tokens.toString());
+        if (!quote || !/^[0-9]+$/.test(quote.outAmountRaw) || BigInt(quote.outAmountRaw) <= 0n) return null;
+        const impact = this.parsePriceImpactPercent(quote.priceImpactPct);
+        if (impact === null || impact > this.maxPriceImpactPercent) return null;
+        const gross = BigInt(quote.outAmountRaw) * BigInt(10_000 - this.maxSlippageBps) / 10_000n;
+        const net = gross - gross * BigInt(this.feeBps) / 10_000n;
+        if (net < group.cost) loss += group.cost - net;
+      } catch {
+        return null;
+      }
+    }
+    return loss;
   }
 
   /** Jupiter reports priceImpactPct as a decimal fraction: 0.05 means 5%. */
