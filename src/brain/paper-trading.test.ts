@@ -448,7 +448,7 @@ test("keeps a bounded state snapshot and restores the complete append-only fill 
   const directory = await mkdtemp(join(tmpdir(), "solana-paper-journal-"));
   const filePath = join(directory, "paper.json");
   const journalPath = filePath + ".fills.jsonl";
-  const journalAsset = { ...asset, initialBalanceRaw: "1000000", buySizeRaw: "1" };
+  const journalAsset = { ...asset, initialBalanceRaw: "1000000", buySizeRaw: "100" };
   try {
     const engine = new PaperTradingEngine({ filePath, quoteAssets: [journalAsset], maxPositionPercent: 100, maxPortfolioExposurePercent: 100 });
     await engine.init();
@@ -462,7 +462,7 @@ test("keeps a bounded state snapshot and restores the complete append-only fill 
     const restarted = new PaperTradingEngine({ filePath, quoteAssets: [journalAsset], maxPositionPercent: 100, maxPortfolioExposurePercent: 100 });
     await restarted.init();
     assert.equal(restarted.snapshot().fills.length, 101);
-    assert.equal(restarted.snapshot().balances[quoteMint], "999899");
+    assert.equal(restarted.snapshot().balances[quoteMint], "989900");
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
 
