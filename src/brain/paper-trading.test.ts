@@ -411,3 +411,35 @@ test("releases portfolio exposure capacity after a partial sale", async () => {
     assert.equal(engine.snapshot().positions.reduce((total, item) => total + BigInt(item.costBasisRaw), 0n), 3000n);
   }, { maxPositionPercent: 20, maxPortfolioExposurePercent: 30 });
 });
+
+
+test("bounds the paper trading queue and rejects excess pending trades", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "solana-paper-queue-"));
+  try {
+    let releaseFirst: (() => void) | undefined;
+    const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve; });
+    const engine = new PaperTradingEngine({
+      filePath: join(directory, "paper.json"),
+      quoteAssets: [asset],
+      maxQueuedTrades: 2,
+      copyDelayMs: 0,
+      quoteProvider: async () => {
+        await firstGate;
+        return { outAmountRaw: "2000", priceImpactPct: "0.01" };
+      },
+    });
+    await engine.init();
+    const first = engine.processTrade(sourceTrade("buy", "queue-first"));
+    const second = engine.processTrade(sourceTrade("buy", "queue-second"));
+    const overflow = await engine.processTrade(sourceTrade("buy", "queue-overflow"));
+    assert.deepEqual(overflow, { executed: false, reason: "paper_queue_full" });
+    releaseFirst?.();
+    const results = await Promise.all([first, second]);
+    assert.equal(results.filter((result) => result.executed).length, 2);
+    assert.equal(engine.snapshot().fills.length, 2);
+    const afterDrain = await engine.processTrade(sourceTrade("buy", "queue-after-drain"));
+    assert.equal(afterDrain.executed, true);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
