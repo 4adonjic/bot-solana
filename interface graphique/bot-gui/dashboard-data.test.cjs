@@ -63,7 +63,7 @@ test('audits persistent files without changing them and reports malformed record
       wallet: 'walletA', signature: 'sigA', mint: 'mintA', side: 'buy',
       tokenAmountRaw: '100', tokenDecimals: 6, slot: 1,
       observedAt: '58876-01-01T00:00:00.000Z',
-    }) + '\\n{bad json}\\n';
+    }) + '\n{bad json}\n';
     await fs.writeFile(trades, original);
     await fs.writeFile(path.join(dir, 'paper-trading.json'), JSON.stringify({
       version: 1, balances: { SOL: '-5' },
@@ -78,6 +78,27 @@ test('audits persistent files without changing them and reports malformed record
     assert.ok(report.findings.some(item => item.file === 'paper-trading.json' && item.message.includes('Solde invalide')));
     assert.equal(await fs.readFile(trades, 'utf8'), original);
     assert.equal(report.files.find(file => file.name === 'wallet-trades.jsonl').status, 'error');
+  } finally { await fs.rm(dir, { recursive: true, force: true }); }
+});
+
+test('accepts valid raw amounts and reads multiple CRLF journal entries', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'bot-gui-health-valid-'));
+  try {
+    const observedAt = '2026-01-02T00:00:00.000Z';
+    const trade = { wallet: 'walletA', signature: 'sigA', mint: 'mintA', side: 'sell',
+      tokenAmountRaw: '100', tokenDecimals: 6, quoteAmountRaw: '80', slot: 1, observedAt };
+    const fill = { wallet: trade.wallet, sourceSignature: trade.signature, mint: trade.mint,
+      quoteMint: 'SOL', side: trade.side, tokenAmountRaw: '100', quoteAmountRaw: '80',
+      feeQuoteRaw: '1', slippageBps: 250, realizedPnlRaw: '-20', observedAt };
+    await fs.writeFile(path.join(dir, 'wallet-trades.jsonl'),
+      [trade, { ...trade, signature: 'sigB' }].map(item => JSON.stringify(item)).join('\r\n') + '\r\n');
+    await fs.writeFile(path.join(dir, 'paper-trading.json'), JSON.stringify({
+      version: 1, balances: { SOL: '80' }, positions: [], fills: [fill],
+    }));
+    await fs.writeFile(path.join(dir, 'paper-trading.json.fills.jsonl'), JSON.stringify(fill) + '\n');
+    const report = await auditDataDirectory(dir, Date.parse('2026-01-03T00:00:00.000Z'));
+    assert.deepEqual(report.findings, []);
+    assert.equal(report.checkedFiles, 3);
   } finally { await fs.rm(dir, { recursive: true, force: true }); }
 });
 

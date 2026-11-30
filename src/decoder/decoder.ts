@@ -68,6 +68,7 @@ export class TransactionDecoder {
         return null;
       }
 
+      if (!tx.meta || tx.meta.err !== null) return null;
       return this.parseTransaction(this.extractParsedTransaction(signature, tx));
     } catch (error: unknown) {
       logger.error(
@@ -82,22 +83,14 @@ export class TransactionDecoder {
    * Decodes all unambiguous wallet token-balance changes in a transaction.
    * Used by the opt-in DEX feed; this is candidate extraction, not proof of a swap.
    */
-  async decodeWalletCandidates(signature: string): Promise<ParsedTrade[]> {
-    try {
-      const tx = await this.connection.getTransaction(signature, {
-        commitment: "confirmed",
-        maxSupportedTransactionVersion: 1,
-      });
-
-      if (!tx) return [];
-      return parseWalletTradeChanges(this.extractParsedTransaction(signature, tx), { requireQuoteEvidence: true });
-    } catch (error: unknown) {
-      logger.error(
-        { signature, error: this.getErrorMessage(error) },
-        "Erreur lors de l'extraction des wallets candidats",
-      );
-      return [];
-    }
+  async decodeWalletCandidates(signature: string, requireTransaction = false): Promise<ParsedTrade[]> {
+    const tx = await this.connection.getTransaction(signature, {
+      commitment: "confirmed",
+      maxSupportedTransactionVersion: 1,
+    });
+    if (!tx && requireTransaction) throw new Error("Transaction historique indisponible");
+    if (!tx?.meta || tx.meta.err !== null) return [];
+    return parseWalletTradeChanges(this.extractParsedTransaction(signature, tx), { requireQuoteEvidence: true });
   }
 
   private extractParsedTransaction(

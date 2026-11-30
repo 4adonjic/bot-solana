@@ -33,7 +33,7 @@ jobs:
         run: npm test
       - name: Install GUI dependencies
         working-directory: interface graphique/bot-gui
-        run: npm install
+        run: npm ci
       - name: Report desktop dependency vulnerabilities
         working-directory: interface graphique/bot-gui
         run: npm audit

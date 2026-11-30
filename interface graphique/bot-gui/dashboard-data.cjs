@@ -120,7 +120,7 @@ async function auditDataDirectory(directory, now = Date.now()) {
   const validDate = value => typeof value === 'string' && Number.isFinite(Date.parse(value)) &&
     Date.parse(value) >= minDate && Date.parse(value) <= now + 5 * 60 * 1000;
   const raw = (value, signed = false) => typeof value === 'string' &&
-    (signed ? /^-?\\d+$/.test(value) : /^\\d+$/.test(value));
+    (signed ? /^-?\d+$/.test(value) : /^\d+$/.test(value));
   const readFileState = async (name, kind) => {
     const file = path.join(directory, name);
     try {
@@ -128,7 +128,7 @@ async function auditDataDirectory(directory, now = Date.now()) {
       let value;
       if (kind === 'jsonl') {
         value = [];
-        const lines = content.split(/\\r?\\n/);
+        const lines = content.split(/\r?\n/);
         for (let i = 0; i < lines.length; i++) {
           if (!lines[i].trim()) continue;
           try { value.push({ item: JSON.parse(lines[i]), line: i + 1 }); }

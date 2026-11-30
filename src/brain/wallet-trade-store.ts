@@ -92,22 +92,19 @@ export class WalletTradeStore {
     const write = async () => {
       // Re-check inside the queue to prevent concurrent duplicate appends.
       const duplicate = this.keys.get(key);
-      if (duplicate) return duplicate;
+      if (duplicate) return { observation: duplicate, inserted: false };
       if (this.trades.length >= this.maxTrades) {
         throw new Error(`Wallet trade history is full (maxTrades: ${this.maxTrades})`);
       }
       await appendFile(this.filePath, `${JSON.stringify(observation)}\n`, "utf8");
       this.keys.set(key, observation);
       this.trades.push(observation);
-      return observation;
+      return { observation, inserted: true };
     };
 
-    let inserted = false;
     const queued = this.writeQueue.then(write, write);
     this.writeQueue = queued.then(() => undefined, () => undefined);
-    const stored = await queued;
-    inserted = stored === observation;
-    return { observation: stored, inserted };
+    return queued;
   }
 
   list(): WalletTradeObservation[] {

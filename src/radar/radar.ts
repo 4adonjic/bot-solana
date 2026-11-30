@@ -40,6 +40,7 @@ export class Radar {
   private readonly subscriptions = new Map<number, string>();
 
   private onTransaction?: OnTransaction;
+  private logGate: (logs: Logs) => boolean = () => true;
   private isRunning = false;
 
   constructor(options: RadarOptions = {}) {
@@ -60,6 +61,10 @@ export class Radar {
 
   setOnTransaction(callback: OnTransaction): void {
     this.onTransaction = callback;
+  }
+
+  setLogGate(gate: (logs: Logs) => boolean): void {
+    this.logGate = gate;
   }
 
   async start(): Promise<void> {
@@ -153,7 +158,7 @@ export class Radar {
       const subscriptionId = this.connection.onLogs(
         wallet,
         (logs: Logs, context: Context) => {
-          if (!logs?.signature) {
+          if (!logs?.signature || !this.logGate(logs) || !this.isRunning || logs.err !== null) {
             return;
           }
 

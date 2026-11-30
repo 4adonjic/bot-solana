@@ -82,10 +82,12 @@ export class WalletHistoryBackfill {
       const wallets = this.options.candidates.list().map((candidate) => candidate.wallet);
       if (wallets.length === 0) return { walletsVisited, signaturesScanned, tradesInserted };
       const count = Math.min(this.options.walletsPerRun, wallets.length);
+      const firstWalletIndex = this.nextWalletIndex;
+      this.nextWalletIndex = (firstWalletIndex + count) % wallets.length;
       for (let offset = 0; offset < count; offset++) {
-        const wallet = wallets[(this.nextWalletIndex + offset) % wallets.length];
+        const wallet = wallets[(firstWalletIndex + offset) % wallets.length];
         if (!wallet) continue;
-        const progress = this.state.wallets[wallet] ?? { scanned: 0, complete: false };
+        const progress = { ...(this.state.wallets[wallet] ?? { scanned: 0, complete: false }) };
         if (progress.complete || progress.scanned >= this.options.maxSignaturesPerWallet) continue;
         walletsVisited++;
         const remaining = this.options.maxSignaturesPerWallet - progress.scanned;
@@ -97,12 +99,11 @@ export class WalletHistoryBackfill {
         );
         if (signatures.length === 0) {
           progress.complete = true;
-          this.state.wallets[wallet] = progress;
-          await this.persist();
+          await this.persist(wallet, progress);
           continue;
         }
         for (const info of signatures) {
-          const decoded = await this.options.decoder.decodeWalletCandidates(info.signature);
+          const decoded = info.err ? [] : await this.options.decoder.decodeWalletCandidates(info.signature, true);
           signaturesScanned++;
           for (const trade of decoded) {
             if (trade.wallet !== wallet || trade.timestamp === undefined || !trade.quoteAmountRaw ||
@@ -139,25 +140,24 @@ export class WalletHistoryBackfill {
           }
           progress.before = info.signature;
           progress.scanned++;
-          this.state.wallets[wallet] = progress;
-          await this.persist();
+          await this.persist(wallet, progress);
         }
         if (signatures.length < limit) {
           progress.complete = true;
-          this.state.wallets[wallet] = progress;
-          await this.persist();
+          await this.persist(wallet, progress);
         }
       }
-      this.nextWalletIndex = (this.nextWalletIndex + count) % wallets.length;
       return { walletsVisited, signaturesScanned, tradesInserted };
     } finally {
       this.running = false;
     }
   }
 
-  private async persist(): Promise<void> {
+  private async persist(wallet: string, progress: BackfillState["wallets"][string]): Promise<void> {
+    const state: BackfillState = { version: 1, wallets: { ...this.state.wallets, [wallet]: { ...progress } } };
     const temporary = `${this.options.statePath}.tmp`;
-    await writeFile(temporary, JSON.stringify(this.state, null, 2), "utf8");
+    await writeFile(temporary, JSON.stringify(state, null, 2), "utf8");
     await rename(temporary, this.options.statePath);
+    this.state = state;
   }
 }

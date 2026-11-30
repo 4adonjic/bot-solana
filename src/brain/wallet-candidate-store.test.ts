@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, rmdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -52,6 +52,22 @@ test("deduplicates the same signature and mint for a wallet", async () => {
     assert.equal(store.get("WalletA")?.observationCount, 1);
     const saved = JSON.parse(await readFile(filePath, "utf8")) as { wallets: Record<string, { observationCount: number }> };
     assert.equal(saved.wallets.WalletA?.observationCount, 1);
+  });
+});
+
+test("retries an observation after a failed candidate snapshot write", async () => {
+  await withTempStore(async (filePath) => {
+    const store = new WalletCandidateStore({ filePath });
+    await store.init();
+    const temporaryPath = filePath + ".tmp";
+    await mkdir(temporaryPath);
+    await assert.rejects(store.record(observation));
+    assert.equal(store.get(observation.wallet), undefined);
+    await rmdir(temporaryPath);
+    assert.equal((await store.record(observation)).observationCount, 1);
+    const restarted = new WalletCandidateStore({ filePath });
+    await restarted.init();
+    assert.equal(restarted.get(observation.wallet)?.observationCount, 1);
   });
 });
 

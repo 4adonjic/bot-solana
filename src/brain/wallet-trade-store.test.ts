@@ -68,9 +68,10 @@ test("serializes concurrent writes and deduplicates them", async () => {
   await withStore(async (path) => {
     const store = new WalletTradeStore({ filePath: path });
     await store.init();
+    const duplicate = observation();
     const results = await Promise.all([
-      store.record(observation()),
-      store.record(observation()),
+      store.record(duplicate),
+      store.record(duplicate),
       store.record(observation({ signature: "SignatureB" })),
     ]);
 

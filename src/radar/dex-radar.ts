@@ -20,8 +20,11 @@ export class DexRadar {
   private readonly commitment: "finalized" | "confirmed" | "processed";
   private readonly maxSeenSignatures: number;
   private readonly subscriptions = new Map<number, string>();
+  private readonly programs = [...new Set(Object.values(DEX_PROGRAM_IDS))];
+  private nextProgram = 0;
   private readonly seenSignatures = new Set<string>();
   private onTransaction?: OnDexTransaction;
+  private logGate: (logs: Logs) => boolean = () => true;
   private isRunning = false;
 
   constructor(options: DexRadarOptions = {}) {
@@ -38,20 +41,23 @@ export class DexRadar {
     this.onTransaction = callback;
   }
 
+  setLogGate(gate: (logs: Logs) => boolean): void {
+    this.logGate = gate;
+  }
+
   async start(): Promise<void> {
     if (this.isRunning) return;
     this.isRunning = true;
 
-    const programs = [...new Set(Object.values(DEX_PROGRAM_IDS))];
-    logger.info({ programCount: programs.length }, "Démarrage du flux de transactions DEX");
+    // Rotate programs instead of subscribing to every high-volume feed at once.
+    const programId = this.programs[this.nextProgram]!;
+    this.nextProgram = (this.nextProgram + 1) % this.programs.length;
 
     try {
-      for (const programId of programs) {
-        if (!this.isRunning) break;
         const subscriptionId = this.connection.onLogs(
           new PublicKey(programId),
           (logs: Logs, context: Context) => {
-            if (!logs?.signature || logs.err !== null || !this.isRunning) return;
+            if (!logs?.signature || !this.logGate(logs) || logs.err !== null || !this.isRunning) return;
             if (this.seenSignatures.has(logs.signature)) return;
 
             this.seenSignatures.add(logs.signature);
@@ -74,14 +80,13 @@ export class DexRadar {
           this.commitment,
         );
         this.subscriptions.set(subscriptionId, programId);
-      }
     } catch (error: unknown) {
       await this.stop();
       throw error;
     }
 
     logger.info(
-      { subscriptionCount: this.subscriptions.size, programs },
+      { subscriptionCount: this.subscriptions.size, programId },
       "Flux de transactions DEX actif",
     );
   }

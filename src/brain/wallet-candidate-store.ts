@@ -47,7 +47,7 @@ export class WalletCandidateStore {
   private readonly maxRecentObservations: number;
   private readonly maxRememberedKeys: number;
   private readonly now: () => Date;
-  private readonly wallets = new Map<string, StoredWalletCandidate>();
+  private wallets = new Map<string, StoredWalletCandidate>();
   private writeQueue: Promise<void> = Promise.resolve();
   private initialized = false;
 
@@ -105,7 +105,12 @@ export class WalletCandidateStore {
   async record(observation: WalletCandidateObservation): Promise<StoredWalletCandidate> {
     this.assertInitialized();
     this.validateObservation(observation);
+    const queued = this.writeQueue.then(() => this.recordAndPersist(observation));
+    this.writeQueue = queued.then(() => undefined, () => undefined);
+    return queued;
+  }
 
+  private async recordAndPersist(observation: WalletCandidateObservation): Promise<StoredWalletCandidate> {
     const observedAt = this.now().toISOString();
     const key = `${observation.signature}:${observation.mint}`;
     const existing = this.wallets.get(observation.wallet);
@@ -130,10 +135,11 @@ export class WalletCandidateStore {
           recentKeys: [key],
         };
 
-    this.wallets.set(observation.wallet, updated);
-    this.evictExcessWallets();
-
-    await this.persist();
+    const wallets = new Map(this.wallets);
+    wallets.set(observation.wallet, updated);
+    this.evictExcessWallets(wallets);
+    await this.persist(wallets);
+    this.wallets = wallets;
     return updated;
   }
 
@@ -147,34 +153,29 @@ export class WalletCandidateStore {
     return [...this.wallets.values()].sort((a, b) => b.lastSeenAt.localeCompare(a.lastSeenAt));
   }
 
-  private async persist(): Promise<void> {
+  private async persist(wallets: ReadonlyMap<string, StoredWalletCandidate>): Promise<void> {
     const snapshot: CandidateStoreFile = {
       version: 1,
-      wallets: Object.fromEntries(this.wallets),
+      wallets: Object.fromEntries(wallets),
     };
     const content = JSON.stringify(snapshot, null, 2);
     const temporaryPath = `${this.filePath}.tmp`;
 
-    const write = async () => {
-      await writeFile(temporaryPath, content, "utf8");
-      await rename(temporaryPath, this.filePath);
-    };
-
-    this.writeQueue = this.writeQueue.then(write, write);
-    await this.writeQueue;
+    await writeFile(temporaryPath, content, "utf8");
+    await rename(temporaryPath, this.filePath);
   }
 
-  private evictExcessWallets(): void {
-    while (this.wallets.size > this.maxWallets) {
+  private evictExcessWallets(wallets: Map<string, StoredWalletCandidate>): void {
+    while (wallets.size > this.maxWallets) {
       let oldestWallet: string | undefined;
       let oldestSeenAt = "";
-      for (const [wallet, candidate] of this.wallets) {
+      for (const [wallet, candidate] of wallets) {
         if (oldestWallet === undefined || candidate.lastSeenAt < oldestSeenAt) {
           oldestWallet = wallet;
           oldestSeenAt = candidate.lastSeenAt;
         }
       }
-      if (oldestWallet !== undefined) this.wallets.delete(oldestWallet);
+      if (oldestWallet !== undefined) wallets.delete(oldestWallet);
     }
   }
 

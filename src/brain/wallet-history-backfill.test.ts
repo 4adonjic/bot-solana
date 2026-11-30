@@ -10,7 +10,7 @@ import type { ParsedTrade } from "../decoder/types.js";
 
 const wallet = "11111111111111111111111111111111";
 
-test("backfill resumes from its saved signature cursor and deduplicates history", async () => {
+test("backfill resumes after a transient decode failure without skipping a signature", async () => {
   const directory = await mkdtemp(join(tmpdir(), "wallet-backfill-"));
   try {
     const candidates = new WalletCandidateStore({ filePath: join(directory, "candidates.json") });
@@ -29,17 +29,29 @@ test("backfill resumes from its saved signature cursor and deduplicates history"
       ]],
       ["history-2", []],
     ]);
+    const cursors: Array<string | undefined> = [];
     const connection = {
-      getSignaturesForAddress: async (_address: unknown, options?: { before?: string; limit?: number }) =>
-        (pages.get(options?.before ?? "") ?? []).slice(0, options?.limit ?? 1000),
+      getSignaturesForAddress: async (_address: unknown, options?: { before?: string; limit?: number }) => {
+        cursors.push(options?.before);
+        return (pages.get(options?.before ?? "") ?? []).slice(0, options?.limit ?? 1000);
+      },
     };
+    pages.set("history-1", [pages.get("")![1]!]);
+    let fail = true;
     const decoder = {
-      decodeWalletCandidates: async (signature: string): Promise<ParsedTrade[]> => [{
-        wallet, signature, mint: "TokenMint", side: "buy", amountIn: 1, amountOut: 0,
-        tokenAmountRaw: "100", tokenDecimals: 6, quoteAmountRaw: "50",
-        quoteMint: "QuoteMint", quoteDecimals: 6, quoteSource: "token_balance",
-        quoteAmountIsEstimate: false, timestamp: 1_700_000_001_000,
-      }],
+      decodeWalletCandidates: async (signature: string, requireTransaction?: boolean): Promise<ParsedTrade[]> => {
+        assert.equal(requireTransaction, true);
+        if (signature === "history-2" && fail) {
+          fail = false;
+          throw new Error("temporary RPC error");
+        }
+        return [{
+          wallet, signature, mint: "TokenMint", side: "buy", amountIn: 1, amountOut: 0,
+          tokenAmountRaw: "100", tokenDecimals: 6, quoteAmountRaw: "50",
+          quoteMint: "QuoteMint", quoteDecimals: 6, quoteSource: "token_balance",
+          quoteAmountIsEstimate: false, timestamp: 1_700_000_001_000,
+        }];
+      },
     };
     const options = {
       connection: connection as never,
@@ -53,18 +65,18 @@ test("backfill resumes from its saved signature cursor and deduplicates history"
     };
     const first = new WalletHistoryBackfill(options);
     await first.init();
-    assert.deepEqual(await first.runBatch(), {
-      walletsVisited: 1, signaturesScanned: 2, tradesInserted: 2,
-    });
-    assert.equal(trades.count(), 2);
+    await assert.rejects(first.runBatch(), /temporary RPC error/);
+    assert.equal(trades.count(), 1);
     const persistedTrades = trades.list();
     assert.equal(persistedTrades[0]?.observedAt, "2023-11-14T22:13:21.000Z");
 
     const restarted = new WalletHistoryBackfill(options);
     await restarted.init();
     assert.deepEqual(await restarted.runBatch(), {
-      walletsVisited: 1, signaturesScanned: 0, tradesInserted: 0,
+      walletsVisited: 1, signaturesScanned: 1, tradesInserted: 1,
     });
+    assert.deepEqual(cursors, [undefined, "history-1"]);
+    assert.deepEqual(await restarted.runBatch(), { walletsVisited: 0, signaturesScanned: 0, tradesInserted: 0 });
     assert.equal(trades.count(), 2);
   } finally {
     await rm(directory, { recursive: true, force: true });

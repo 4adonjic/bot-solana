@@ -88,7 +88,9 @@ async function saveSettings(envFile, input) {
   values.ENABLE_PAPER_TRADING = String(settings.enablePaperTrading);
   const output = Object.entries(values).map(([key, value]) => key + '=' + JSON.stringify(value)).join('\n') + '\n';
   await fs.mkdir(path.dirname(envFile), { recursive: true });
-  await fs.writeFile(envFile, output, { encoding: 'utf8', mode: 0o600 });
+  const temporary = envFile + '.tmp';
+  await fs.writeFile(temporary, output, { encoding: 'utf8', mode: 0o600 });
+  await fs.rename(temporary, envFile);
   return readSettings(envFile);
 }
 

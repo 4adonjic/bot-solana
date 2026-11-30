@@ -1,8 +1,9 @@
 import { mkdir, readFile, writeFile, rename } from "node:fs/promises";
-import { Connection, PublicKey } from "@solana/web3.js";
+import { Connection, PublicKey, type Logs } from "@solana/web3.js";
 import { config } from "./config/env.js";
 import { logger } from "./core/logger.js";
-import { rateLimitedRpcFetch } from "./core/rpc-fetch.js";
+import { getRpcUsage, rateLimitedRpcFetch } from "./core/rpc-fetch.js";
+import { LOG_STREAM_WINDOW_MS, LogStreamBudget } from "./core/log-stream-budget.js";
 import { defaultRadar } from "./radar/radar.js";
 import { defaultDexRadar } from "./radar/dex-radar.js";
 import { defaultDecoder } from "./decoder/decoder.js";
@@ -21,6 +22,15 @@ import { JupiterQuoteProvider } from "./brain/jupiter-quote-provider.js";
 import { auditDataDirectory } from "./brain/data-integrity.js";
 
 const activeIntervals: NodeJS.Timeout[] = [];
+const activeWork = new Set<Promise<unknown>>();
+let shuttingDown = false;
+
+function track<T>(work: Promise<T>): Promise<T> {
+  activeWork.add(work);
+  const finished = () => { activeWork.delete(work); };
+  void work.then(finished, finished);
+  return work;
+}
 
 async function main(): Promise<void> {
   const connection = new Connection(config.rpcHttpUrl, { commitment: "confirmed", fetch: rateLimitedRpcFetch });
@@ -35,14 +45,56 @@ async function main(): Promise<void> {
   );
 
   const version = await connection.getVersion();
+  if (shuttingDown) return;
   logger.info(
     { rpcHostname: new URL(config.rpcHttpUrl).hostname, targetWallets: config.targetWallets, version },
     "Connexion RPC etablie - Module 1 initialise",
   );
 
+  const wsBudget = new LogStreamBudget();
+  let subscriptionPause: Promise<unknown> | undefined;
+  let subscriptionsInitialized = false;
+  let switchingStreams = false;
+  const stopStreams = () => Promise.allSettled([defaultRadar.stop(), defaultDexRadar.stop()]);
+  const allowLog = (logs: Logs) => {
+    const allowed = wsBudget.consume(logs);
+    if (!allowed && !subscriptionPause && !shuttingDown) {
+      logger.warn(wsBudget.usage(), "Budget WebSocket atteint : abonnements en pause jusqu’au prochain intervalle");
+      subscriptionPause = track(stopStreams());
+    }
+    return allowed && !subscriptionPause && !shuttingDown;
+  };
+  defaultRadar.setLogGate(allowLog);
+  defaultDexRadar.setLogGate(allowLog);
+  activeIntervals.push(setInterval(() => {
+    wsBudget.resetWindow();
+    if (shuttingDown || !subscriptionsInitialized || switchingStreams ||
+      (!subscriptionPause && !config.enableDexDiscovery)) return;
+    switchingStreams = true;
+    void track((async () => {
+      if (config.enableDexDiscovery) await defaultDexRadar.stop();
+      await subscriptionPause;
+      if (shuttingDown) return;
+      subscriptionPause = undefined;
+      const results = await Promise.allSettled([
+        ...(config.targetWallets.length > 0 ? [defaultRadar.start()] : []),
+        ...(config.enableDexDiscovery ? [defaultDexRadar.start()] : []),
+      ]);
+      if (results.some(result => result.status === "rejected")) {
+        logger.warn("Reprise incomplète du flux WebSocket : nouvel essai au prochain intervalle");
+        if (!shuttingDown) {
+          subscriptionPause ??= track(stopStreams());
+        }
+      }
+    })().catch((error: unknown) => {
+      logger.warn({ err: error }, "Échec de la rotation des abonnements WebSocket");
+    }).finally(() => { switchingStreams = false; }));
+  }, LOG_STREAM_WINDOW_MS));
+
   // Module 1 : surveillance des wallets cibles.
   // Modules 2 et 3 : décodage puis analyse de sécurité en lecture seule.
-  defaultRadar.setOnTransaction(async (signature, slot) => {
+  const inspectTarget = createConcurrencyLimiter(async ({ signature, slot }: { signature: string; slot: number }) => {
+    if (shuttingDown) return;
     logger.info({ signature, slot }, "Transaction détectée par le radar, décodage en cours...");
 
     const trade = await defaultDecoder.decode(signature);
@@ -83,6 +135,11 @@ async function main(): Promise<void> {
       // A security-analysis failure must never stop the radar.
       logger.error({ mint: trade.mint, error }, "Échec inattendu de l'analyse de sécurité");
     }
+  }, { maxConcurrent: 2, maxQueued: 12 });
+  defaultRadar.setOnTransaction((signature, slot) => {
+    if (!shuttingDown) return track(inspectTarget({ signature, slot }).catch((error: unknown) => {
+      logger.debug({ err: error }, "Observation ciblée ignorée");
+    }));
   });
 
   if (config.targetWallets.length > 0) {
@@ -90,6 +147,7 @@ async function main(): Promise<void> {
   } else {
     logger.info("Aucun wallet manuel configuré : radar ciblé désactivé.");
   }
+  if (shuttingDown) return;
 
   if (config.enableDexDiscovery) {
     const integrity = await auditDataDirectory("data");
@@ -158,9 +216,11 @@ async function main(): Promise<void> {
     if (paperEngine) {
       await paperEngine.init();
       await refreshManualPaperWallets();
-      const manualWalletRefreshInterval = setInterval(() => void refreshManualPaperWallets(), 2_000);
-      activeIntervals.push(manualWalletRefreshInterval);
-      manualWalletRefreshInterval.unref();
+      if (!shuttingDown) {
+        const manualWalletRefreshInterval = setInterval(() => void refreshManualPaperWallets(), 2_000);
+        activeIntervals.push(manualWalletRefreshInterval);
+        manualWalletRefreshInterval.unref();
+      }
       const paperSnapshot = paperEngine.snapshot();
       logger.warn(
         {
@@ -183,64 +243,69 @@ async function main(): Promise<void> {
         "PAPER TRADING ACTIF : portefeuille fictif uniquement, aucune transaction blockchain ne sera envoyée",
       );
     }
-    // Serialize refreshes: backfill, live discovery and the periodic monitor
-    // can all request a ranking update at nearly the same time.
-    let rankingRefreshQueue: Promise<void> = Promise.resolve();
+    let rankingRefresh: Promise<void> | undefined;
     const refreshWalletRanking = (): Promise<void> => {
-      const refresh = rankingRefreshQueue.then(async (): Promise<void> => {
-    const performance = calculateWalletPerformance(tradeStore.list());
-    const rankings = rankWallets(performance);
-    // Persist every evaluated wallet, including provisional/ineligible rankings,
-    // so the desktop dashboard can explain why a candidate is not selected.
-    await mkdir("data", { recursive: true });
-    const rankingPath = "data/wallet-rankings.json";
-    const rankingTempPath = rankingPath + ".tmp";
-    await writeFile(rankingTempPath, JSON.stringify({
-      version: 1,
-      generatedAt: new Date().toISOString(),
-      wallets: rankings,
-    }, null, 2), "utf8");
-    await rename(rankingTempPath, rankingPath);
-    const eligible = rankings.filter((item) => item.eligible);
-    const selected = selectWalletsForPaperTrading(rankings);
-    const persistentWatchlist = await selectionStore.sync(rankings, selected);
-    selectedWalletKeys = new Set(persistentWatchlist.filter((item) => item.active)
-      .map((item) => walletSelectionKey(item.wallet, item.quoteMint)));
-    logger.info(
-      {
-        historicalTradesLoaded: tradeStore.count(),
-        performanceGroupsLoaded: performance.length,
-        walletsWithEnoughData: eligible.length,
-        topWallets: eligible.slice(0, 10),
-        selectedForPaperTrading: persistentWatchlist.filter((item) => item.active),
-        persistentWatchlist,
-      },
-      "Classement des wallets et sélection automatique Paper Trading (score minimum 65, maximum 10)",
-    );
-      });
-      rankingRefreshQueue = refresh.catch((error: unknown) => {
-        logger.error({ err: error }, "Échec du recalcul périodique du classement des wallets");
-      });
-      return refresh;
+      rankingRefresh ??= track((async (): Promise<void> => {
+        const trades = tradeStore.list();
+        const performance = calculateWalletPerformance(trades);
+        const rankings = rankWallets(performance);
+        // Keep provisional rankings so the dashboard can explain ineligibility.
+        await mkdir("data", { recursive: true });
+        const rankingPath = "data/wallet-rankings.json";
+        const rankingTempPath = rankingPath + ".tmp";
+        await writeFile(rankingTempPath, JSON.stringify({
+          version: 1,
+          generatedAt: new Date().toISOString(),
+          wallets: rankings,
+        }, null, 2), "utf8");
+        await rename(rankingTempPath, rankingPath);
+        const eligible = rankings.filter((item) => item.eligible);
+        const selected = selectWalletsForPaperTrading(rankings);
+        const persistentWatchlist = await selectionStore.sync(rankings, selected);
+        const activeWallets = persistentWatchlist.filter((item) => item.active);
+        selectedWalletKeys = new Set(activeWallets.map((item) => walletSelectionKey(item.wallet, item.quoteMint)));
+        logger.info(
+          {
+            historicalTradesLoaded: trades.length,
+            performanceGroupsLoaded: performance.length,
+            walletsWithEnoughData: eligible.length,
+            topWallets: eligible.slice(0, 10),
+            selectedForPaperTrading: activeWallets,
+            persistentWatchlistSize: persistentWatchlist.length,
+          },
+          "Classement des wallets et sélection automatique Paper Trading (score minimum 65, maximum 10)",
+        );
+      })().finally(() => { rankingRefresh = undefined; }));
+      return rankingRefresh;
     };
     logger.info(
       { candidateWalletsLoaded: candidateStore.list().length, historicalTradesLoaded: tradeStore.count() },
       "Registres persistants chargés",
     );
     await refreshWalletRanking();
+    if (shuttingDown) return;
+    let newTradesSinceRanking = 0;
+    const refreshAfterTrades = (count: number): void => {
+      newTradesSinceRanking += count;
+      if (shuttingDown || newTradesSinceRanking < 100) return;
+      newTradesSinceRanking = 0;
+      void refreshWalletRanking().catch((error: unknown) => {
+        logger.error({ err: error }, "Échec du recalcul du classement des wallets");
+      });
+    };
     const runHistoryBackfill = async (): Promise<void> => {
       try {
         const result = await historyBackfill.runBatch();
         if (result.signaturesScanned > 0) {
           logger.info(result, "Backfill historique des wallets (lecture seule)");
-          if (result.tradesInserted > 0) await refreshWalletRanking();
+          refreshAfterTrades(result.tradesInserted);
         }
       } catch (error) {
         logger.warn({ err: error }, "Échec d’un lot de backfill historique; reprise au prochain cycle");
       }
     };
-    void runHistoryBackfill();
-    const historyBackfillInterval = setInterval(() => void runHistoryBackfill(), 15_000);
+    void track(runHistoryBackfill());
+    const historyBackfillInterval = setInterval(() => void track(runHistoryBackfill()), 15_000);
     activeIntervals.push(historyBackfillInterval);
     historyBackfillInterval.unref();
 
@@ -255,20 +320,15 @@ async function main(): Promise<void> {
     }, WALLET_REASSESSMENT_INTERVAL_MS);
     walletReassessmentInterval.unref();
     activeIntervals.push(walletReassessmentInterval);
-    let newTradesSinceRanking = 0;
-    const rankingRefreshInterval = 100;
     // Keep discovery below the shared Helius HTTP RPC budget. DEX logs can
     // arrive in large bursts, so sample before enqueueing any transaction fetch.
-    const DEX_DECODE_MIN_INTERVAL_MS = 250; // at most 4 transaction fetches/second
-    const decodeCandidatesLimited = createConcurrencyLimiter(
-      (signature: string) => defaultDecoder.decodeWalletCandidates(signature),
-      { maxConcurrent: 2, maxQueued: 20 },
-    );
+    const DEX_DECODE_MIN_INTERVAL_MS = 1_000;
     let nextDexDecodeAt = 0;
     const dexStats = {
       eventsReceived: 0,
       sampledOut: 0,
       queueFull: 0,
+      decodeErrors: 0,
       transactionsDecoded: 0,
       candidateTrades: 0,
     };
@@ -277,28 +337,24 @@ async function main(): Promise<void> {
       dexStats.eventsReceived = 0;
       dexStats.sampledOut = 0;
       dexStats.queueFull = 0;
+      dexStats.decodeErrors = 0;
       dexStats.transactionsDecoded = 0;
       dexStats.candidateTrades = 0;
-      logger.info(snapshot, "Statistiques du flux DEX (intervalle de 15 secondes)");
+      logger.info({ ...snapshot, rpcSinceStartup: getRpcUsage(), webSocketSinceStartup: wsBudget.usage(),
+        rssMiB: Math.round(process.memoryUsage.rss() / 2 ** 20) },
+        "Statistiques du flux DEX (intervalle de 15 secondes)");
     }, 15_000);
     dexStatsInterval.unref();
     activeIntervals.push(dexStatsInterval);
 
-    defaultDexRadar.setOnTransaction(async (signature, slot) => {
-      dexStats.eventsReceived += 1;
-      const now = Date.now();
-      if (now < nextDexDecodeAt) {
-        dexStats.sampledOut += 1;
-        return;
-      }
-      nextDexDecodeAt = now + DEX_DECODE_MIN_INTERVAL_MS;
-
+    const processDexTransaction = createConcurrencyLimiter(async ({ signature, slot }: { signature: string; slot: number }) => {
+      if (shuttingDown) return;
       let candidates;
       try {
-        candidates = await decodeCandidatesLimited(signature);
-      } catch {
-        // Queue pressure is reported by the periodic aggregate below, not per event.
-        dexStats.queueFull += 1;
+        candidates = await defaultDecoder.decodeWalletCandidates(signature);
+      } catch (error) {
+        dexStats.decodeErrors += 1;
+        logger.debug({ signature, err: error }, "Transaction DEX indisponible");
         return;
       }
       dexStats.transactionsDecoded += 1;
@@ -309,7 +365,7 @@ async function main(): Promise<void> {
         try {
           const observedAt = candidate.timestamp === undefined
             ? new Date().toISOString()
-            : new Date(candidate.timestamp * 1000).toISOString();
+            : new Date(candidate.timestamp).toISOString();
           const historyResult = await tradeStore.record({
             wallet: candidate.wallet,
             signature: candidate.signature,
@@ -329,13 +385,7 @@ async function main(): Promise<void> {
             ...(candidate.quoteAmountIsEstimate === undefined ? {} : { quoteAmountIsEstimate: candidate.quoteAmountIsEstimate }),
             ...(candidate.dexProgramId ? { dexProgramId: candidate.dexProgramId } : {}),
           });
-          if (historyResult.inserted) {
-            newTradesSinceRanking++;
-            if (newTradesSinceRanking >= rankingRefreshInterval) {
-              await refreshWalletRanking();
-              newTradesSinceRanking = 0;
-            }
-          }
+          if (historyResult.inserted) refreshAfterTrades(1);
           const stored = await candidateStore.record({
             wallet: candidate.wallet,
             signature: candidate.signature,
@@ -351,7 +401,7 @@ async function main(): Promise<void> {
             ...(candidate.dexProgramId ? { dexProgramId: candidate.dexProgramId } : {}),
           });
 
-          if (paperEngine && historyResult.inserted && candidate.quoteMint) {
+          if (!shuttingDown && paperEngine && historyResult.inserted && candidate.quoteMint) {
             const automaticallySelected = selectedWalletKeys.has(walletSelectionKey(candidate.wallet, candidate.quoteMint));
             const manuallySelected = manualPaperWallets.has(candidate.wallet);
             if (!automaticallySelected && !manuallySelected) {
@@ -378,7 +428,7 @@ async function main(): Promise<void> {
                   },
                   "Paper Trading ignoré : sécurité ou liquidité minimale non validée (même pour les wallets forcés manuellement)",
                 );
-              } else {
+              } else if (!shuttingDown) {
                 const paperResult = await paperEngine.processTrade({
                   wallet: candidate.wallet,
                   signature: candidate.signature,
@@ -439,28 +489,47 @@ async function main(): Promise<void> {
           );
         }
       }
+    }, { maxConcurrent: 6, maxQueued: 4 });
+
+    defaultDexRadar.setOnTransaction((signature, slot) => {
+      if (shuttingDown) return;
+      dexStats.eventsReceived += 1;
+      const now = performance.now();
+      if (now < nextDexDecodeAt) {
+        dexStats.sampledOut += 1;
+        return;
+      }
+      nextDexDecodeAt = now + DEX_DECODE_MIN_INTERVAL_MS;
+      return track(processDexTransaction({ signature, slot }).catch((error: unknown) => {
+        dexStats.queueFull += 1;
+        logger.debug({ err: error }, "Traitement DEX ignoré");
+      }));
     });
 
-    await defaultDexRadar.start();
+    if (!subscriptionPause) await defaultDexRadar.start();
   } else {
     logger.info(
       "Découverte DEX désactivée. Définir ENABLE_DEX_DISCOVERY=true pour activer le flux.",
     );
   }
+  subscriptionsInitialized = true;
 }
 
 let shutdownPromise: Promise<void> | undefined;
 
 async function shutdown(signal: string): Promise<void> {
   if (shutdownPromise) return shutdownPromise;
+  shuttingDown = true;
   shutdownPromise = (async () => {
     logger.info({ signal }, "Arrêt propre du bot demandé");
     for (const interval of activeIntervals) clearInterval(interval);
     activeIntervals.length = 0;
     const results = await Promise.allSettled([defaultRadar.stop(), defaultDexRadar.stop()]);
+    await Promise.allSettled([...activeWork]);
     const failures = results.filter((result) => result.status === "rejected");
     if (failures.length > 0) logger.error({ failures: failures.length }, "Certaines ressources n'ont pas pu être arrêtées proprement");
     logger.info("Arrêt du bot terminé");
+    if (process.connected) process.disconnect?.();
   })();
   return shutdownPromise;
 }
@@ -472,7 +541,15 @@ process.once("SIGTERM", () => {
   void shutdown("SIGTERM").finally(() => { process.exitCode = 0; });
 });
 
-main().catch((error: unknown) => {
+process.on("message", (message: unknown) => {
+  if (message === "shutdown") void shutdown("desktop");
+});
+if (process.connected) process.once("disconnect", () => void shutdown("desktop disconnected"));
+
+track(main()).then(() => {
+  if (shuttingDown) return;
+  if (process.connected) process.send?.("ready");
+}).catch((error: unknown) => {
   logger.error({ err: error }, "Erreur fatale au demarrage");
   void shutdown("startup failure").finally(() => { process.exitCode = 1; });
 });

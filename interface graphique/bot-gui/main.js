@@ -2,6 +2,7 @@ const { app, BrowserWindow, ipcMain } = require('electron');
 const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
+const readline = require('node:readline');
 const { loadDashboardSnapshot, auditDataDirectory } = require('./dashboard-data.cjs');
 const { readSettings, saveSettings, addObservedWallet, removeObservedWallet } = require('./settings-store.cjs');
 const { readManualWallets, addManualWallet, removeManualWallet } = require('./manual-wallet-store.cjs');
@@ -10,17 +11,26 @@ const packagedBackendRoot = path.join(process.resourcesPath, 'backend');
 const projectRoot = process.env.BOT_PROJECT_ROOT || (app.isPackaged
   ? packagedBackendRoot
   : path.resolve(__dirname, '..', '..'));
-const runtimeDataDirectory = app.isPackaged ? app.getPath('userData') : projectRoot;
+const runtimeDataDirectory = path.resolve(process.env.BOT_RUNTIME_DIR || (app.isPackaged ? app.getPath('userData') : projectRoot));
 const dataDirectory = process.env.BOT_DATA_DIR || path.join(runtimeDataDirectory, 'data');
 const backendEntry = path.join(projectRoot, 'dist', 'index.js');
 const backendWorkingDirectory = runtimeDataDirectory;
-const backendEnvFile = path.join(backendWorkingDirectory, '.env');
+const backendEnvFile = path.resolve(process.env.BOT_ENV_FILE || path.join(backendWorkingDirectory, '.env'));
 const manualPaperWalletFile = path.join(dataDirectory, 'manual-paper-wallets.json');
 const windows = new Set();
 const MAX_LOG_LINES = 300;
 let botProcess = null;
 let botStatus = { state: 'stopped', pid: null, startedAt: null, exitCode: null, message: 'Bot arrêté' };
 let botLogs = [];
+let stopDeadline;
+let quitRequested = false;
+let settingsWrite = Promise.resolve();
+
+function updateSettings(operation) {
+  const pending = settingsWrite.then(operation);
+  settingsWrite = pending.then(() => undefined, () => undefined);
+  return pending;
+}
 
 function publish(channel, payload) {
   for (const win of windows) {
@@ -33,14 +43,15 @@ function setBotStatus(next) {
   publish('bot:status', botStatus);
 }
 
-function appendLog(source, chunk) {
-  const lines = String(chunk).split(/\r?\n/).filter(Boolean);
-  for (const line of lines) {
-    const entry = { at: new Date().toISOString(), source, message: line };
-    botLogs.push(entry);
-    if (botLogs.length > MAX_LOG_LINES) botLogs = botLogs.slice(-MAX_LOG_LINES);
-    publish('bot:log', entry);
-  }
+function appendLog(source, line) {
+  if (!line) return;
+  const message = line.replace(/\b(?:https?|wss?):\/\/[^\s"'<>\\]+/gi, (url) => {
+    try { return new URL(url).origin; } catch { return '[URL masquée]'; }
+  });
+  const entry = { at: new Date().toISOString(), source, message };
+  botLogs.push(entry);
+  if (botLogs.length > MAX_LOG_LINES) botLogs.shift();
+  publish('bot:log', entry);
 }
 
 function startBot() {
@@ -48,7 +59,7 @@ function startBot() {
   if (!fs.existsSync(backendEntry)) {
     throw new Error('Moteur introuvable. Réinstallez l’application ou reconstruisez le paquet Windows.');
   }
-  if (app.isPackaged && !fs.existsSync(backendEnvFile)) {
+  if (!fs.existsSync(backendEnvFile)) {
     throw new Error('Configuration absente. Le fichier .env doit être placé dans le dossier de données de Solana Bot.');
   }
 
@@ -62,25 +73,26 @@ function startBot() {
       ELECTRON_RUN_AS_NODE: '1',
       DOTENV_CONFIG_PATH: backendEnvFile,
     },
-    stdio: ['ignore', 'pipe', 'pipe'],
+    stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
   });
   botProcess = child;
-  child.stdout.on('data', chunk => appendLog('info', chunk));
-  child.stderr.on('data', chunk => appendLog('error', chunk));
-  child.once('spawn', () => setBotStatus({
-    state: 'running', pid: child.pid ?? null, startedAt: new Date().toISOString(), message: 'Moteur démarré',
-  }));
+  readline.createInterface({ input: child.stdout }).on('line', line => appendLog('info', line));
+  readline.createInterface({ input: child.stderr }).on('line', line => appendLog('error', line));
+  child.on('message', message => {
+    if (message !== 'ready' || botStatus.state !== 'starting') return;
+    setBotStatus({ state: 'running', pid: child.pid ?? null, startedAt: new Date().toISOString(), message: 'Moteur démarré' });
+  });
   child.once('error', error => {
     appendLog('error', error.message);
-    botProcess = null;
-    setBotStatus({ state: 'stopped', pid: null, message: 'Échec du démarrage : ' + error.message });
   });
-  child.once('exit', (code, signal) => {
+  child.once('close', (code, signal) => {
+    clearTimeout(stopDeadline);
     botProcess = null;
     setBotStatus({
       state: 'stopped', pid: null, exitCode: code,
       message: signal ? 'Bot arrêté (' + signal + ')' : 'Bot arrêté (code ' + code + ')',
     });
+    if (quitRequested) app.quit();
   });
   return botStatus;
 }
@@ -90,8 +102,17 @@ function stopBot() {
     setBotStatus({ state: 'stopped', pid: null, message: 'Bot déjà arrêté' });
     return botStatus;
   }
+  if (botStatus.state === 'stopping') return botStatus;
+  const child = botProcess;
   setBotStatus({ state: 'stopping', message: 'Arrêt du moteur…' });
-  botProcess.kill();
+  stopDeadline = setTimeout(() => {
+    appendLog('error', 'Le moteur n’a pas terminé son arrêt dans le délai imparti.');
+    child.kill();
+  }, 60_000);
+  stopDeadline.unref();
+  if (child.connected) child.send('shutdown', error => {
+    if (error) appendLog('error', error.message);
+  });
   return botStatus;
 }
 
@@ -117,7 +138,7 @@ ipcMain.handle('dashboard:get-snapshot', async () => loadDashboardSnapshot(dataD
 ipcMain.handle('health:get-report', async () => auditDataDirectory(dataDirectory));
 ipcMain.handle('settings:get', async () => readSettings(backendEnvFile));
 ipcMain.handle('settings:save', async (_event, input) => ({
-  settings: await saveSettings(backendEnvFile, input),
+  settings: await updateSettings(() => saveSettings(backendEnvFile, input)),
   restartRequired: true,
   botRunning: botStatus.state !== 'stopped',
 }));
@@ -128,11 +149,11 @@ ipcMain.handle('wallets:get-manual', async () => ({
 ipcMain.handle('wallets:add-manual', async (_event, input) => {
   const wallet = String(input?.wallet || '').trim();
   if (input?.mode === 'observe') {
-    const settings = await addObservedWallet(backendEnvFile, wallet);
+    const settings = await updateSettings(() => addObservedWallet(backendEnvFile, wallet));
     return { mode: 'observe', wallets: settings.targetWallets.split(/[\s,;]+/).filter(Boolean), restartRequired: true };
   }
   if (input?.mode === 'paper') {
-    const wallets = await addManualWallet(manualPaperWalletFile, wallet);
+    const wallets = await updateSettings(() => addManualWallet(manualPaperWalletFile, wallet));
     return { mode: 'paper', wallets, restartRequired: false };
   }
   throw new Error('Mode de wallet invalide.');
@@ -140,11 +161,11 @@ ipcMain.handle('wallets:add-manual', async (_event, input) => {
 ipcMain.handle('wallets:remove-manual', async (_event, input) => {
   const wallet = String(input?.wallet || '').trim();
   if (input?.mode === 'observe') {
-    const settings = await removeObservedWallet(backendEnvFile, wallet);
+    const settings = await updateSettings(() => removeObservedWallet(backendEnvFile, wallet));
     return { mode: 'observe', wallets: settings.targetWallets.split(/[\s,;]+/).filter(Boolean), restartRequired: true };
   }
   if (input?.mode === 'paper') {
-    const wallets = await removeManualWallet(manualPaperWalletFile, wallet);
+    const wallets = await updateSettings(() => removeManualWallet(manualPaperWalletFile, wallet));
     return { mode: 'paper', wallets, restartRequired: false };
   }
   throw new Error('Mode de wallet invalide.');
@@ -154,9 +175,22 @@ ipcMain.handle('bot:get-logs', () => botLogs);
 ipcMain.handle('bot:start', () => startBot());
 ipcMain.handle('bot:stop', () => stopBot());
 
-app.whenReady().then(createWindow);
+if (app.requestSingleInstanceLock()) {
+  app.whenReady().then(createWindow);
+  app.on('second-instance', () => {
+    const [window] = windows;
+    if (!window) return;
+    if (window.isMinimized()) window.restore();
+    window.focus();
+  });
+} else {
+  app.quit();
+}
 app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
-app.on('before-quit', () => {
-  if (botProcess) botProcess.kill();
+app.on('before-quit', event => {
+  if (!botProcess) return;
+  event.preventDefault();
+  quitRequested = true;
+  stopBot();
 });
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
