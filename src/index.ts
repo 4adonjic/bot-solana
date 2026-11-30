@@ -352,15 +352,12 @@ async function main(): Promise<void> {
           });
 
           if (paperEngine && historyResult.inserted && candidate.quoteMint) {
-            const ranking = rankWallets(calculateWalletPerformance(tradeStore.list()));
-            const leader = ranking.find((item) =>
-              item.wallet === candidate.wallet && item.quoteMint === candidate.quoteMint,
-            );
+            const automaticallySelected = selectedWalletKeys.has(walletSelectionKey(candidate.wallet, candidate.quoteMint));
             const manuallySelected = manualPaperWallets.has(candidate.wallet);
-            if ((!leader?.eligible || !selectedWalletKeys.has(walletSelectionKey(candidate.wallet, candidate.quoteMint))) && !manuallySelected) {
+            if (!automaticallySelected && !manuallySelected) {
               logger.debug(
-                { wallet: candidate.wallet, quoteMint: candidate.quoteMint, matchedSells: leader?.matchedSellCount ?? 0, activeDays: leader?.activeDays ?? 0 },
-                "Paper Trading ignoré : wallet non retenu automatiquement et non sélectionné manuellement (échantillon, rentabilité ou score insuffisant)",
+                { wallet: candidate.wallet, quoteMint: candidate.quoteMint },
+                "Paper Trading ignoré : wallet non retenu automatiquement et non sélectionné manuellement (classement périodique)",
               );
             } else {
               const security = await analyzeCachedSecurity(candidate.mint);
