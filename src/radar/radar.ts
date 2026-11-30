@@ -14,7 +14,7 @@ export type OnTransaction = (
   signature: string,
   slot: number,
   accountChanges: AccountChange[],
-) => void;
+) => void | Promise<void>;
 
 export interface RadarOptions {
   wsRpcUrlOverride?: string;
@@ -157,14 +157,14 @@ export class Radar {
             return;
           }
 
-          try {
-            this.onTransaction?.(logs.signature, context.slot, []);
-          } catch (error: unknown) {
-            logger.error(
-              { wallet: walletAddress, error: this.getErrorMessage(error) },
-              "Erreur dans le callback de transaction du radar",
-            );
-          }
+          void Promise.resolve()
+            .then(() => this.onTransaction?.(logs.signature, context.slot, []))
+            .catch((error: unknown) => {
+              logger.error(
+                { wallet: walletAddress, err: error },
+                "Erreur dans le callback de transaction du radar",
+              );
+            });
         },
         this.commitment,
       );
