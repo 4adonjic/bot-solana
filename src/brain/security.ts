@@ -26,7 +26,6 @@ export interface SecurityAssessment {
 
 const LIMITS = {
   minimumLiquidityUsd: 20_000,
-  lowLiquidityUsd: 20_000,
   highTop10Percent: 50,
   elevatedTop10Percent: 30,
   veryFewHolders: 50,
@@ -67,9 +66,6 @@ export function assessTokenSecurity(
   } else if (snapshot.liquidityUsd < LIMITS.minimumLiquidityUsd) {
     riskScore += 25;
     reasons.push(`Liquidity is below $${LIMITS.minimumLiquidityUsd.toLocaleString("en-US")}`);
-  } else if (snapshot.liquidityUsd < LIMITS.lowLiquidityUsd) {
-    riskScore += 10;
-    reasons.push(`Liquidity is below $${LIMITS.lowLiquidityUsd.toLocaleString("en-US")}`);
   }
 
   if (snapshot.top10HolderPercent === undefined) {
