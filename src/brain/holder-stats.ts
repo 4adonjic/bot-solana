@@ -30,7 +30,7 @@ export function calculateHolderStats(
   accounts: readonly unknown[],
   supplyRaw: string,
 ): HolderStats {
-  if (!/^\\d+$/.test(supplyRaw) || BigInt(supplyRaw) <= 0n) {
+  if (!/^\d+$/.test(supplyRaw) || BigInt(supplyRaw) <= 0n) {
     throw new Error("Invalid or zero token supply");
   }
 
@@ -90,7 +90,7 @@ export async function fetchHolderStats(
   const supplyResponse = await connection.getTokenSupply(mint, "confirmed");
   const supplyRaw = supplyResponse.value.amount;
 
-  if (!/^\\d+$/.test(supplyRaw) || BigInt(supplyRaw) <= 0n) {
+  if (!/^\d+$/.test(supplyRaw) || BigInt(supplyRaw) <= 0n) {
     throw new Error("Mint supply is unavailable or zero");
   }
 
