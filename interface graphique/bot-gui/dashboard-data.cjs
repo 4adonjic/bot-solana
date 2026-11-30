@@ -77,12 +77,13 @@ function summarizePaperFills(fills) {
 }
 
 async function loadDashboardSnapshot(directory) {
-  const [candidateData, watchlistData, paperData, rankingData, trades] = await Promise.all([
+  const [candidateData, watchlistData, paperData, rankingData, trades, journalFills] = await Promise.all([
     readJson(path.join(directory, 'wallet-candidates.json'), { version: 1, wallets: {} }),
     readJson(path.join(directory, 'wallet-watchlist.json'), { version: 1, wallets: {} }),
     readJson(path.join(directory, 'paper-trading.json'), null),
     readJson(path.join(directory, 'wallet-rankings.json'), { version: 1, wallets: [] }),
     readJsonLines(path.join(directory, 'wallet-trades.jsonl')),
+    readJsonLines(path.join(directory, 'paper-trading.json.fills.jsonl')),
   ]);
   const candidates = candidateData && candidateData.version === 1 && candidateData.wallets && typeof candidateData.wallets === 'object'
     ? Object.values(candidateData.wallets) : [];
@@ -90,7 +91,7 @@ async function loadDashboardSnapshot(directory) {
     ? Object.values(watchlistData.wallets) : [];
   const rankings = rankingData && rankingData.version === 1 && Array.isArray(rankingData.wallets) ? rankingData.wallets : [];
   const paper = paperData && paperData.version === 1 && paperData.balances && Array.isArray(paperData.positions) && Array.isArray(paperData.fills)
-    ? paperData : null;
+    ? { ...paperData, fills: journalFills.length > 0 ? journalFills : paperData.fills } : null;
   const paperPerformance = paper ? summarizePaperFills(paper.fills) : null;
   return {
     generatedAt: new Date().toISOString(), dataDirectory: directory,
