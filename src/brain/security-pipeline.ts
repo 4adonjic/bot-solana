@@ -16,17 +16,16 @@ export interface TokenSecurityReport {
 }
 
 /**
- * Collects the three available sources independently. A failed source stays
- * missing in the snapshot, which makes the scorer return review rather than
- * silently treating unavailable data as safe.
+ * Fetches mint metadata and liquidity concurrently, then queries holder accounts
+ * only under the token program that actually owns the mint. A failed source
+ * stays missing in the snapshot, which makes the scorer require review.
  */
 export async function analyzeTokenSecurity(
   connection: Connection,
   mint: string,
 ): Promise<TokenSecurityReport> {
-  const [authorities, holders, liquidity] = await Promise.allSettled([
+  const [authorities, liquidity] = await Promise.allSettled([
     fetchMintAuthorities(connection, mint),
-    fetchHolderStats(connection, mint),
     fetchTokenLiquidityUsd(mint),
   ]);
 
@@ -35,14 +34,19 @@ export async function analyzeTokenSecurity(
 
   if (authorities.status === "fulfilled") {
     Object.assign(snapshot, authorities.value);
+    const tokenProgram = authorities.value.tokenProgram;
+    if (tokenProgram) {
+      try {
+        Object.assign(snapshot, await fetchHolderStats(connection, mint, tokenProgram));
+      } catch (error) {
+        sourceErrors.push(`Holders: ${errorMessage(error)}`);
+      }
+    } else {
+      sourceErrors.push("Holders: mint token program could not be determined");
+    }
   } else {
     sourceErrors.push(`Authorities: ${errorMessage(authorities.reason)}`);
-  }
-
-  if (holders.status === "fulfilled") {
-    Object.assign(snapshot, holders.value);
-  } else {
-    sourceErrors.push(`Holders: ${errorMessage(holders.reason)}`);
+    sourceErrors.push("Holders: skipped because the mint token program is unknown");
   }
 
   if (liquidity.status === "fulfilled") {
