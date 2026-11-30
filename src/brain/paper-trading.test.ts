@@ -229,7 +229,10 @@ test("uses a fresh quote after the configured delay and fails closed when unavai
     delete quoteModeTrade.quoteAmountIsEstimate;
     const result = await engine.processTrade(quoteModeTrade);
     assert.equal(result.executed, true);
-    assert.deepEqual(quoteCalls, [[quoteMint, "TestTokenMint", "990"]]);
+    assert.equal(quoteCalls.length, 2);
+    assert.deepEqual(quoteCalls[0], [quoteMint, "TestTokenMint", "990"]);
+    assert.deepEqual(quoteCalls[1]?.slice(0, 2), ["TestTokenMint", quoteMint]);
+    if (result.executed) assert.equal(quoteCalls[1]?.[2], result.fill.tokenAmountRaw);
     if (result.executed) {
       const simulatedTokens = BigInt(result.fill.tokenAmountRaw);
       assert.equal(simulatedTokens >= 1900n && simulatedTokens <= 1960n, true);
@@ -487,7 +490,7 @@ test("migrates a legacy Paper Trading snapshot into the append-only journal", as
 test("blocks new buys on open liquidation losses while allowing exits", async () => {
   const directory = await mkdtemp(join(tmpdir(), "solana-paper-open-loss-"));
   try {
-    let exitQuote = "400";
+    let exitQuote = "1000";
     const filePath = join(directory, "paper.json");
     const options: PaperTradingOptions = {
       filePath, quoteAssets: [asset], copyDelayMs: 0, slippageBps: 0, feeBps: 0,
@@ -499,6 +502,7 @@ test("blocks new buys on open liquidation losses while allowing exits", async ()
     const engine = new PaperTradingEngine(options);
     await engine.init();
     assert.equal((await engine.processTrade(sourceTrade("buy", "open-loss-first"))).executed, true);
+    exitQuote = "400";
     const restarted = new PaperTradingEngine(options);
     await restarted.init();
     assert.deepEqual(await restarted.processTrade(sourceTrade("buy", "open-loss-blocked")), {
@@ -516,16 +520,48 @@ test("blocks new buys on open liquidation losses while allowing exits", async ()
 test("blocks entries when open positions cannot be valued", async () => {
   const directory = await mkdtemp(join(tmpdir(), "solana-paper-missing-mark-"));
   try {
+    let missingMark = false;
     const engine = new PaperTradingEngine({
       filePath: join(directory, "paper.json"), quoteAssets: [asset], copyDelayMs: 0,
-      quoteProvider: async (inputMint) => inputMint === quoteMint
+      quoteProvider: async (inputMint) => inputMint === quoteMint || !missingMark
         ? { outAmountRaw: "1000", priceImpactPct: "0.01" } : null,
     });
     await engine.init();
     assert.equal((await engine.processTrade(sourceTrade("buy", "missing-mark-first"))).executed, true);
+    missingMark = true;
     assert.deepEqual(await engine.processTrade(sourceTrade("buy", "missing-mark-next")), {
       executed: false, reason: "open_position_valuation_unavailable",
     });
     assert.equal(engine.snapshot().fills.length, 1);
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test("rejects simulated entries without a viable reverse quote and leaves state untouched", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "solana-paper-reverse-"));
+  try {
+    const cases = [
+      { reverse: null, reason: "reverse_quote_unavailable" },
+      { reverse: { outAmountRaw: "1000" }, reason: "reverse_quote_invalid_price_impact" },
+      { reverse: { outAmountRaw: "1000", priceImpactPct: "0.06" }, reason: "reverse_quote_invalid_price_impact" },
+      { reverse: { outAmountRaw: "799", priceImpactPct: "0.01" }, reason: "reverse_quote_excessive_round_trip_loss" },
+      { reverse: { outAmountRaw: "800", priceImpactPct: "0.01" }, reason: null },
+    ];
+    for (const [index, item] of cases.entries()) {
+      const engine = new PaperTradingEngine({
+        filePath: join(directory, "paper-" + index + ".json"),
+        quoteAssets: [asset], copyDelayMs: 0, slippageBps: 0, feeBps: 0,
+        quoteProvider: async (inputMint) => inputMint === quoteMint
+          ? { outAmountRaw: "1000", priceImpactPct: "0.01" } : item.reverse,
+      });
+      await engine.init();
+      const before = engine.snapshot();
+      const result = await engine.processTrade(sourceTrade("buy", "reverse-" + index));
+      if (item.reason) {
+        assert.deepEqual(result, { executed: false, reason: item.reason });
+        assert.deepEqual(engine.snapshot(), before);
+      } else {
+        assert.equal(result.executed, true);
+      }
+    }
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
