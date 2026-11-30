@@ -474,6 +474,7 @@ test("migrates a legacy Paper Trading snapshot into the append-only journal", as
     await original.init();
     await original.processTrade(sourceTrade("buy", "legacy-fill"));
     const legacySnapshot = original.snapshot();
+    await rm(filePath + ".fills.jsonl");
     await writeFile(filePath, JSON.stringify(legacySnapshot), "utf8");
     const migrated = new PaperTradingEngine({ filePath, quoteAssets: [asset] });
     await migrated.init();
