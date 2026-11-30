@@ -9,8 +9,10 @@ export interface TokenSecuritySnapshot {
   liquidityUsd?: number;
   /** Combined ownership percentage of the ten largest holders. */
   top10HolderPercent?: number;
-  /** Number of distinct token holders. */
+  /** Number of distinct on-curve wallet holders. */
   holderCount?: number;
+  /** Supply share controlled by off-curve authorities, including pool/vault PDAs. */
+  programControlledPercent?: number;
   tokenProgram?: "spl-token" | "token-2022";
   token2022Extensions?: string[];
 }
@@ -101,6 +103,18 @@ export function assessTokenSecurity(
       if (extensions.has("defaultAccountState")) { riskScore += 35; reasons.push("Token-2022 default account state requires manual review"); }
       if (extensions.has("nonTransferable")) { riskScore += 100; reasons.push("Token-2022 mint is non-transferable"); }
       if (extensions.has("confidentialTransferMint")) { riskScore += 25; reasons.push("Token-2022 confidential transfers are enabled"); }
+    }
+  }
+
+  if (snapshot.programControlledPercent !== undefined) {
+    if (!Number.isFinite(snapshot.programControlledPercent) || snapshot.programControlledPercent < 0 || snapshot.programControlledPercent > 100) {
+      missingChecks.push("valid program-controlled supply percentage");
+    } else if (snapshot.programControlledPercent > 50) {
+      riskScore += 35;
+      reasons.push("Program-derived authorities control more than 50% of supply");
+    } else if (snapshot.programControlledPercent > 30) {
+      riskScore += 25;
+      reasons.push("Program-derived authorities control more than 30% of supply");
     }
   }
 
