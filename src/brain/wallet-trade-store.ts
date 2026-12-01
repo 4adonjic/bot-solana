@@ -25,6 +25,7 @@ export class WalletTradeStore {
   private readonly maxTrades: number;
   private readonly trades: WalletTradeObservation[] = [];
   private readonly keys = new Map<string, WalletTradeObservation>();
+  private readonly exactTransactions = new Set<string>();
   private writeQueue: Promise<void> = Promise.resolve();
   private initialized = false;
 
@@ -69,8 +70,7 @@ export class WalletTradeStore {
       if (this.trades.length >= this.maxTrades) {
         throw new Error(`Wallet trade history exceeds maxTrades (${this.maxTrades})`);
       }
-      this.keys.set(key, parsed);
-      this.trades.push(parsed);
+      this.index(key, parsed);
     }
 
     this.initialized = true;
@@ -97,8 +97,7 @@ export class WalletTradeStore {
         throw new Error(`Wallet trade history is full (maxTrades: ${this.maxTrades})`);
       }
       await appendFile(this.filePath, `${JSON.stringify(observation)}\n`, "utf8");
-      this.keys.set(key, observation);
-      this.trades.push(observation);
+      this.index(key, observation);
       return { observation, inserted: true };
     };
 
@@ -115,6 +114,21 @@ export class WalletTradeStore {
   count(): number {
     this.assertInitialized();
     return this.trades.length;
+  }
+
+  hasExactTransaction(wallet: string, signature: string, slot: number, blockTime: number): boolean {
+    this.assertInitialized();
+    return this.exactTransactions.has(JSON.stringify([wallet, signature, slot, blockTime * 1000]));
+  }
+
+  private index(key: string, trade: WalletTradeObservation): void {
+    this.keys.set(key, trade);
+    this.trades.push(trade);
+    if (trade.timestampIsEstimated !== true && trade.quoteAmountIsEstimate === false &&
+      trade.quoteSource === "token_balance" && trade.quoteMint && trade.quoteAmountRaw &&
+      trade.quoteDecimals !== undefined) {
+      this.exactTransactions.add(JSON.stringify([trade.wallet, trade.signature, trade.slot, Date.parse(trade.observedAt)]));
+    }
   }
 
   private keyOf(trade: Pick<WalletTradeObservation, "wallet" | "signature" | "mint">): string {

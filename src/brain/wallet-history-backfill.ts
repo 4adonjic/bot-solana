@@ -2,7 +2,7 @@ import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { PublicKey, type Connection } from "@solana/web3.js";
 import type { TransactionDecoder } from "../decoder/decoder.js";
-import type { WalletCandidateStore } from "./wallet-candidate-store.js";
+import type { StoredWalletCandidate, WalletCandidateStore } from "./wallet-candidate-store.js";
 import type { WalletTradeStore } from "./wallet-trade-store.js";
 
 interface BackfillState {
@@ -23,6 +23,18 @@ export interface WalletHistoryBackfillOptions {
 
 const DEFAULT_STATE_PATH = "data/wallet-history-backfill.json";
 
+function hasBuyAndSell(candidate: StoredWalletCandidate): boolean {
+  const buys = new Set<string>();
+  const sells = new Set<string>();
+  for (const trade of candidate.recentObservations) {
+    if (!trade.quoteMint || trade.quoteSource !== "token_balance" || trade.quoteAmountIsEstimate !== false) continue;
+    const [same, opposite] = trade.side === "buy" ? [buys, sells] : [sells, buys];
+    if (opposite.has(trade.quoteMint)) return true;
+    same.add(trade.quoteMint);
+  }
+  return false;
+}
+
 /**
  * Conservative, resumable historical backfill. It scans a bounded number of
  * signatures per wallet and per cycle; the shared RPC fetch limiter is applied
@@ -33,7 +45,8 @@ export class WalletHistoryBackfill {
     Pick<WalletHistoryBackfillOptions, "connection" | "decoder" | "candidates" | "trades">;
   private state: BackfillState = { version: 1, wallets: {} };
   private initialized = false;
-  private nextWalletIndex = 0;
+  private readonly pending = new Set<string>();
+  private nextTurn = 0;
   private running = false;
 
   constructor(options: WalletHistoryBackfillOptions) {
@@ -78,17 +91,30 @@ export class WalletHistoryBackfill {
     let walletsVisited = 0;
     let signaturesScanned = 0;
     let tradesInserted = 0;
+    const visited: string[] = [];
     try {
-      const wallets = this.options.candidates.list().map((candidate) => candidate.wallet);
-      if (wallets.length === 0) return { walletsVisited, signaturesScanned, tradesInserted };
-      const count = Math.min(this.options.walletsPerRun, wallets.length);
-      const firstWalletIndex = this.nextWalletIndex;
-      this.nextWalletIndex = (firstWalletIndex + count) % wallets.length;
-      for (let offset = 0; offset < count; offset++) {
-        const wallet = wallets[(firstWalletIndex + offset) % wallets.length];
-        if (!wallet) continue;
+      const candidates = new Map(this.options.candidates.list().map(candidate => [candidate.wallet, candidate]));
+      for (const wallet of this.pending) {
+        if (!candidates.has(wallet)) this.pending.delete(wallet);
+      }
+      for (const wallet of candidates.keys()) {
+        if (this.canScan(wallet)) this.pending.add(wallet);
+      }
+      while (walletsVisited < this.options.walletsPerRun && this.pending.size > 0) {
+        let wallet = this.pending.values().next().value!;
+        // Keep one turn in four for the oldest waiting wallet.
+        if (this.nextTurn % 4 !== 3) {
+          for (const candidate of this.pending) {
+            if (hasBuyAndSell(candidates.get(candidate)!)) {
+              wallet = candidate;
+              break;
+            }
+          }
+        }
+        this.nextTurn++;
+        this.pending.delete(wallet);
+        visited.push(wallet);
         const progress = { ...(this.state.wallets[wallet] ?? { scanned: 0, complete: false }) };
-        if (progress.complete || progress.scanned >= this.options.maxSignaturesPerWallet) continue;
         walletsVisited++;
         const remaining = this.options.maxSignaturesPerWallet - progress.scanned;
         const limit = Math.min(this.options.signaturesPerWalletRun, remaining);
@@ -103,7 +129,10 @@ export class WalletHistoryBackfill {
           continue;
         }
         for (const info of signatures) {
-          const decoded = info.err ? [] : await this.options.decoder.decodeWalletCandidates(info.signature, true);
+          // Strict decoding produces at most one trade per wallet in a transaction.
+          const known = typeof info.blockTime === "number" &&
+            this.options.trades.hasExactTransaction(wallet, info.signature, info.slot, info.blockTime);
+          const decoded = info.err || known ? [] : await this.options.decoder.decodeWalletCandidates(info.signature, true);
           signaturesScanned++;
           for (const trade of decoded) {
             if (trade.wallet !== wallet || trade.timestamp === undefined || !trade.quoteAmountRaw ||
@@ -149,8 +178,16 @@ export class WalletHistoryBackfill {
       }
       return { walletsVisited, signaturesScanned, tradesInserted };
     } finally {
+      for (const wallet of visited) {
+        if (this.canScan(wallet)) this.pending.add(wallet);
+      }
       this.running = false;
     }
+  }
+
+  private canScan(wallet: string): boolean {
+    const progress = this.state.wallets[wallet];
+    return !progress || (!progress.complete && progress.scanned < this.options.maxSignaturesPerWallet);
   }
 
   private async persist(wallet: string, progress: BackfillState["wallets"][string]): Promise<void> {

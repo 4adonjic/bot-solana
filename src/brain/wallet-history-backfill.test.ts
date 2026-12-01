@@ -82,3 +82,64 @@ test("backfill resumes after a transient decode failure without skipping a signa
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+test("backfill favours wallets with usable buys and sells and reuses their exact history", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "wallet-backfill-priority-"));
+  try {
+    const strong = "So11111111111111111111111111111111111111112";
+    const weak = "11111111111111111111111111111111";
+    const candidates = new WalletCandidateStore({ filePath: join(directory, "candidates.json") });
+    const filePath = join(directory, "trades.jsonl");
+    const trades = new WalletTradeStore({ filePath });
+    await candidates.init();
+    await trades.init();
+    const exact = {
+      wallet: strong, mint: "TokenMint", slot: 1, tokenAmountRaw: "100",
+      quoteMint: "QuoteMint", quoteAmountRaw: "50", quoteDecimals: 6,
+      quoteSource: "token_balance" as const, quoteAmountIsEstimate: false,
+    };
+    await candidates.record({ ...exact, signature: "buy", side: "buy" });
+    await candidates.record({ ...exact, signature: "sell", side: "sell" });
+    await candidates.record({ ...exact, wallet: weak, signature: "weak", side: "buy" });
+    const blockTime = 1_700_000_000;
+    await trades.record({ ...exact, signature: "buy", side: "buy", tokenDecimals: 6,
+      observedAt: new Date(blockTime * 1000).toISOString() });
+    const restartedTrades = new WalletTradeStore({ filePath });
+    await restartedTrades.init();
+
+    const visited: string[] = [];
+    const rpcDecodes: string[] = [];
+    const backfill = new WalletHistoryBackfill({
+      candidates,
+      trades: restartedTrades,
+      statePath: join(directory, "backfill.json"),
+      walletsPerRun: 1,
+      signaturesPerWalletRun: 1,
+      connection: {
+        getSignaturesForAddress: async (key, options) => {
+          visited.push(key.toBase58());
+          return [{
+            signature: options?.before ? options.before + "-older" : "buy",
+            slot: 1, blockTime, err: null, memo: null,
+          }];
+        },
+      },
+      decoder: {
+        decodeWalletCandidates: async signature => {
+          rpcDecodes.push(signature);
+          return [];
+        },
+      },
+    });
+    await backfill.init();
+    assert.deepEqual(await backfill.runBatch(), { walletsVisited: 1, signaturesScanned: 1, tradesInserted: 0 });
+    assert.deepEqual(rpcDecodes, []);
+    await backfill.runBatch();
+    await backfill.runBatch();
+    await backfill.runBatch();
+    assert.deepEqual(visited, [strong, strong, strong, weak]);
+    assert.deepEqual(rpcDecodes, ["buy-older", "buy-older-older", "buy"]);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
