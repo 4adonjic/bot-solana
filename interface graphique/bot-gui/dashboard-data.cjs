@@ -16,6 +16,26 @@ async function readJsonLines(file) {
   } catch (error) { if (error && error.code === 'ENOENT') return []; throw error; }
 }
 
+async function readTradeTail(file) {
+  let handle;
+  try { handle = await fs.open(file, 'r'); }
+  catch (error) { if (error?.code === 'ENOENT') return { count: 0, recent: [] }; throw error; }
+  const recent = [];
+  let count = 0;
+  let lineNumber = 0;
+  try {
+    for await (const line of handle.readLines({ autoClose: false })) {
+      lineNumber++;
+      if (!line.trim()) continue;
+      try { recent[count % 100] = JSON.parse(line); }
+      catch { throw new Error('JSON invalide dans ' + path.basename(file) + ', ligne ' + lineNumber); }
+      count++;
+    }
+  } finally { await handle.close(); }
+  const start = count < 100 ? 0 : count % 100;
+  return { count, recent: [...recent.slice(start), ...recent.slice(0, start)].reverse() };
+}
+
 function summarizePaperFills(fills) {
   const summaries = new Map();
   const walletSummaries = new Map();
@@ -82,7 +102,7 @@ async function loadDashboardSnapshot(directory) {
     readJson(path.join(directory, 'wallet-watchlist.json'), { version: 1, wallets: {} }),
     readJson(path.join(directory, 'paper-trading.json'), null),
     readJson(path.join(directory, 'wallet-rankings.json'), { version: 1, wallets: [] }),
-    readJsonLines(path.join(directory, 'wallet-trades.jsonl')),
+    readTradeTail(path.join(directory, 'wallet-trades.jsonl')),
     readJsonLines(path.join(directory, 'paper-trading.json.fills.jsonl')),
   ]);
   const candidates = candidateData && candidateData.version === 1 && candidateData.wallets && typeof candidateData.wallets === 'object'
@@ -95,16 +115,16 @@ async function loadDashboardSnapshot(directory) {
   const paperPerformance = paper ? summarizePaperFills(paper.fills) : null;
   return {
     generatedAt: new Date().toISOString(), dataDirectory: directory,
-    sources: { candidates: candidates.length > 0, rankings: rankings.length > 0, trades: trades.length > 0, watchlist: watchlist.length > 0, paper: paper !== null },
+    sources: { candidates: candidates.length > 0, rankings: rankings.length > 0, trades: trades.count > 0, watchlist: watchlist.length > 0, paper: paper !== null },
     counts: {
-      candidates: candidates.length, evaluatedWallets: rankings.length, observedTrades: trades.length, trackedWallets: watchlist.length,
+      candidates: candidates.length, evaluatedWallets: rankings.length, observedTrades: trades.count, trackedWallets: watchlist.length,
       activeWallets: watchlist.filter(x => x && x.active === true).length,
       paperFills: paper ? paper.fills.length : 0, openPositions: paper ? paper.positions.length : 0,
     },
     rankings: rankings.sort((a,b) => Number(b.eligible)-Number(a.eligible) || Number(b.reliabilityScore ?? -1)-Number(a.reliabilityScore ?? -1)),
     candidates: candidates.sort((a,b) => String(b.lastSeenAt || '').localeCompare(String(a.lastSeenAt || ''))).slice(0,100),
     watchlist: watchlist.sort((a,b) => Number(b.active)-Number(a.active) || Number(b.reliabilityScore || 0)-Number(a.reliabilityScore || 0)),
-    trades: trades.slice(-100).reverse(),
+    trades: trades.recent,
     paper: paper ? { balances: paper.balances, positions: paper.positions, performance: paperPerformance.byAsset, walletPerformance: paperPerformance.byWallet, fills: paper.fills.slice(-100).reverse() } : null,
   };
 }

@@ -104,9 +104,25 @@ export interface BotStatus {
   message: string;
 }
 export interface BotLogEntry {
+  id: number;
   at: string;
   source: string;
   message: string;
+}
+export interface BotTelemetry {
+  at: number;
+  pid: number;
+  rssMiB: number;
+  eventsReceived: number;
+  transactionsDecoded: number;
+  decodeErrors: number;
+  queueFull: number;
+  httpCredits: number;
+  httpRequests: number;
+  httpRateLimited: number;
+  httpQueueRejected: number;
+  websocketCredits: number;
+  websocketPauses: number;
 }
 declare global {
   interface Window {
@@ -120,10 +136,12 @@ declare global {
       removeManualWallet: (input: { wallet: string; mode: 'observe' | 'paper' }) => Promise<{ mode: 'observe' | 'paper'; wallets: string[]; restartRequired: boolean }>;
       getBotStatus: () => Promise<BotStatus>;
       getBotLogs: () => Promise<BotLogEntry[]>;
+      getBotTelemetry: () => Promise<BotTelemetry | null>;
       startBot: () => Promise<BotStatus>;
       stopBot: () => Promise<BotStatus>;
       onBotStatus: (callback: (status: BotStatus) => void) => () => void;
       onBotLog: (callback: (entry: BotLogEntry) => void) => () => void;
+      onBotTelemetry: (callback: (telemetry: BotTelemetry | null) => void) => () => void;
     };
   }
 }

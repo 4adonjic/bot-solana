@@ -10,8 +10,14 @@ contextBridge.exposeInMainWorld('botDashboard', Object.freeze({
   removeManualWallet: input => ipcRenderer.invoke('wallets:remove-manual', input),
   getBotStatus: () => ipcRenderer.invoke('bot:get-status'),
   getBotLogs: () => ipcRenderer.invoke('bot:get-logs'),
+  getBotTelemetry: () => ipcRenderer.invoke('bot:get-telemetry'),
   startBot: () => ipcRenderer.invoke('bot:start'),
   stopBot: () => ipcRenderer.invoke('bot:stop'),
+  onBotTelemetry: callback => {
+    const listener = (_event, telemetry) => callback(telemetry);
+    ipcRenderer.on('bot:telemetry', listener);
+    return () => ipcRenderer.removeListener('bot:telemetry', listener);
+  },
   onBotStatus: callback => {
     const listener = (_event, status) => callback(status);
     ipcRenderer.on('bot:status', listener);

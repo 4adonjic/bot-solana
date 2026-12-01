@@ -6,6 +6,7 @@ const readline = require('node:readline');
 const { loadDashboardSnapshot, auditDataDirectory } = require('./dashboard-data.cjs');
 const { readSettings, saveSettings, addObservedWallet, removeObservedWallet } = require('./settings-store.cjs');
 const { readManualWallets, addManualWallet, removeManualWallet } = require('./manual-wallet-store.cjs');
+const { readTelemetry } = require('./run-monitor.cjs');
 
 const packagedBackendRoot = path.join(process.resourcesPath, 'backend');
 const projectRoot = process.env.BOT_PROJECT_ROOT || (app.isPackaged
@@ -22,6 +23,8 @@ const MAX_LOG_LINES = 300;
 let botProcess = null;
 let botStatus = { state: 'stopped', pid: null, startedAt: null, exitCode: null, message: 'Bot arrêté' };
 let botLogs = [];
+let nextLogId = 0;
+let telemetry = null;
 let stopDeadline;
 let quitRequested = false;
 let settingsWrite = Promise.resolve();
@@ -48,7 +51,12 @@ function appendLog(source, line) {
   const message = line.replace(/\b(?:https?|wss?):\/\/[^\s"'<>\\]+/gi, (url) => {
     try { return new URL(url).origin; } catch { return '[URL masquée]'; }
   });
-  const entry = { at: new Date().toISOString(), source, message };
+  const entry = { id: nextLogId++, at: new Date().toISOString(), source, message };
+  const sample = readTelemetry(line);
+  if (sample && sample.pid === botProcess?.pid && (!telemetry || sample.at > telemetry.at)) {
+    telemetry = sample;
+    publish('bot:telemetry', telemetry);
+  }
   botLogs.push(entry);
   if (botLogs.length > MAX_LOG_LINES) botLogs.shift();
   publish('bot:log', entry);
@@ -64,6 +72,8 @@ function startBot() {
   }
 
   botLogs = [];
+  telemetry = null;
+  publish('bot:telemetry', telemetry);
   setBotStatus({ state: 'starting', pid: null, startedAt: null, exitCode: null, message: 'Démarrage du moteur…' });
   const child = spawn(process.execPath, [backendEntry], {
     cwd: backendWorkingDirectory,
@@ -172,6 +182,7 @@ ipcMain.handle('wallets:remove-manual', async (_event, input) => {
 });
 ipcMain.handle('bot:get-status', () => botStatus);
 ipcMain.handle('bot:get-logs', () => botLogs);
+ipcMain.handle('bot:get-telemetry', () => telemetry);
 ipcMain.handle('bot:start', () => startBot());
 ipcMain.handle('bot:stop', () => stopBot());
 

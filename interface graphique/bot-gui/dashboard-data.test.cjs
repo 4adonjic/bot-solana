@@ -45,6 +45,22 @@ test('returns empty collections when data files do not exist', async () => {
   } finally { await fs.rm(dir, { recursive: true, force: true }); }
 });
 
+test('counts the complete trade journal and returns the latest hundred in display order', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'bot-gui-tail-'));
+  try {
+    const file = path.join(dir, 'wallet-trades.jsonl');
+    const lines = Array.from({ length: 103 }, (_, index) => JSON.stringify({ signature: String(index) }));
+    await fs.writeFile(file, lines.join('\r\n') + '\r\n');
+    const snapshot = await loadDashboardSnapshot(dir);
+    assert.equal(snapshot.counts.observedTrades, 103);
+    assert.equal(snapshot.trades.length, 100);
+    assert.equal(snapshot.trades[0].signature, '102');
+    assert.equal(snapshot.trades[99].signature, '3');
+    await fs.appendFile(file, '{invalid json}\n');
+    await assert.rejects(loadDashboardSnapshot(dir), /JSON invalide.*ligne 104/);
+  } finally { await fs.rm(dir, { recursive: true, force: true }); }
+});
+
 test('rejects malformed JSONL instead of silently hiding corrupted history', async () => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'bot-gui-invalid-'));
   try {

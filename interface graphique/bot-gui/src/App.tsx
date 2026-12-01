@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
-import type { HealthReport, Snapshot } from "./types";
+import type { BotLogEntry, BotStatus, BotTelemetry, HealthReport, Snapshot } from "./types";
 import SettingsPage from "./Settings";
 import ManualWallets from "./ManualWallets";
+import { EngineJournal, RunMonitor } from "./RunMonitor";
 
 type Page = "overview" | "wallets" | "paper" | "activity" | "health" | "settings";
 const nav: Array<{ id: Page; label: string; icon: string }> = [
@@ -14,6 +15,7 @@ const nav: Array<{ id: Page; label: string; icon: string }> = [
   { id: "settings", label: "Paramètres", icon: "⚙" },
 ];
 const short = (value?: string) => value ? value.slice(0, 6) + "…" + value.slice(-5) : "—";
+const count = new Intl.NumberFormat("fr-FR");
 const date = (value?: string) => value ? new Date(value).toLocaleString("fr-FR", { dateStyle: "medium", timeStyle: "short" }) : "—";
 const money = (raw?: string, decimals = 9) => {
   if (!raw || !/^\d+$/.test(raw)) return "—";
@@ -105,37 +107,96 @@ export default function App() {
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
   const [updated, setUpdated] = useState("");
-  const [botStatus, setBotStatus] = useState<{ state: "stopped" | "starting" | "running" | "stopping"; pid: number | null; startedAt: string | null; exitCode: number | null; message: string }>({ state: "stopped", pid: null, startedAt: null, exitCode: null, message: "État inconnu" });
-  const [botLogs, setBotLogs] = useState<Array<{ at: string; source: string; message: string }>>([]);
+  const [botStatus, setBotStatus] = useState<BotStatus>({ state: "stopped", pid: null, startedAt: null, exitCode: null, message: "État inconnu" });
+  const [botLogs, setBotLogs] = useState<BotLogEntry[]>([]);
+  const [telemetry, setTelemetry] = useState<BotTelemetry | null>(null);
   const [botActionError, setBotActionError] = useState("");
+  const [autoRefresh, setAutoRefresh] = useState(true);
+  const [healthLoading, setHealthLoading] = useState(false);
+  const [healthError, setHealthError] = useState("");
+  const refreshing = useRef(false);
+  const checkingHealth = useRef(false);
   const [fillSideFilter, setFillSideFilter] = useState("all");
   const [fillAssetFilter, setFillAssetFilter] = useState("all");
   const [fillSearch, setFillSearch] = useState("");
 
-  const refresh = useCallback(async () => {
-    setLoading(true);
+  const refresh = useCallback(async (background = false) => {
+    if (refreshing.current) return;
+    refreshing.current = true;
+    if (!background) setLoading(true);
     try {
       if (!window.botDashboard) throw new Error("Cette console doit être lancée avec l'application Electron.");
-      const report = await window.botDashboard.getHealthReport();
-      setHealth(report);
       const next = await window.botDashboard.getSnapshot();
       setSnapshot(next);
       setUpdated(new Date().toLocaleTimeString("fr-FR"));
       setError("");
     } catch (e) {
       setError(e instanceof Error ? e.message : "Erreur de lecture des données.");
-    } finally { setLoading(false); }
+    } finally {
+      refreshing.current = false;
+      if (!background) setLoading(false);
+    }
+  }, []);
+
+  const refreshHealth = useCallback(async () => {
+    if (checkingHealth.current) return;
+    checkingHealth.current = true;
+    setHealthLoading(true);
+    setHealthError("");
+    try {
+      if (!window.botDashboard) throw new Error("Cette console doit être lancée avec l'application Electron.");
+      setHealth(await window.botDashboard.getHealthReport());
+    } catch (e) {
+      setHealthError(e instanceof Error ? e.message : "Impossible de contrôler les données.");
+    } finally {
+      checkingHealth.current = false;
+      setHealthLoading(false);
+    }
   }, []);
 
   useEffect(() => { void refresh(); }, [refresh]);
+  useEffect(() => { if (page === "health") void refreshHealth(); }, [page, refreshHealth]);
+  useEffect(() => {
+    if (!autoRefresh || botStatus.state !== "running" || page === "health" || page === "settings") return;
+    if (!document.hidden) void refresh(true);
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void refresh(true);
+    }, 60_000);
+    return () => window.clearInterval(timer);
+  }, [autoRefresh, botStatus.state, page, refresh]);
 
   useEffect(() => {
-    if (!window.botDashboard) return;
-    void window.botDashboard.getBotStatus().then(setBotStatus).catch(() => undefined);
-    void window.botDashboard.getBotLogs().then(setBotLogs).catch(() => undefined);
-    const offStatus = window.botDashboard.onBotStatus(setBotStatus);
-    const offLog = window.botDashboard.onBotLog(entry => setBotLogs(current => [...current.slice(-299), entry]));
-    return () => { offStatus(); offLog(); };
+    const bridge = window.botDashboard;
+    if (!bridge) return;
+    let active = true;
+    let statusSeen = false;
+    let logReset = false;
+    let sampleSeen = false;
+    const offStatus = bridge.onBotStatus(status => {
+      statusSeen = true;
+      setBotStatus(status);
+      if (status.state === "starting") {
+        logReset = true;
+        setBotLogs([]);
+      }
+    });
+    const offLog = bridge.onBotLog(entry => {
+      setBotLogs(current => [...current.slice(-299), entry]);
+    });
+    const offTelemetry = bridge.onBotTelemetry(sample => {
+      sampleSeen = true;
+      setTelemetry(sample);
+    });
+    void bridge.getBotStatus().then(status => { if (active && !statusSeen) setBotStatus(status); }).catch(() => undefined);
+    void bridge.getBotLogs().then(logs => {
+      if (!active || logReset) return;
+      setBotLogs(current => {
+        const byId = new Map([...logs, ...current].map(entry => [entry.id, entry]));
+        return [...byId.values()].sort((a, b) => a.id - b.id).slice(-300);
+      });
+    }).catch(() => undefined);
+    void bridge.getBotTelemetry().then(sample => { if (active && !sampleSeen) setTelemetry(sample); }).catch(() => undefined);
+    return () => { active = false; offStatus(); offLog(); offTelemetry(); };
   }, []);
 
   const controlBot = async (action: "start" | "stop") => {
@@ -148,7 +209,8 @@ export default function App() {
     }
   };
   const activeCount = snapshot?.counts.activeWallets ?? 0;
-  const recentFills = useMemo(() => snapshot?.paper?.fills.slice(-8).reverse() ?? [], [snapshot]);
+  const recentFills = snapshot?.paper?.fills.slice(0, 5) ?? [];
+  const balances = Object.entries(snapshot?.paper?.balances ?? {});
   const filteredPaperFills = useMemo(() => {
     const fills = snapshot?.paper?.fills ?? [];
     const query = fillSearch.trim().toLowerCase();
@@ -161,27 +223,39 @@ export default function App() {
 
   return <div className="shell">
     <aside className="sidebar">
-      <div className="brand"><div className="brand-mark">S</div><div><b>SOLANA BOT</b><small>TRADING INTELLIGENCE</small></div></div>
-      <div className="side-label">ESPACE DE TRAVAIL</div>
-      <nav>{nav.map(item => <button key={item.id} className={page === item.id ? "nav-item selected" : "nav-item"} onClick={() => setPage(item.id)}><span className="nav-icon">{item.icon}</span>{item.label}{page === item.id && <i />}</button>)}</nav>
-      <div className="sidebar-bottom"><span className="status-dot" /> Mode simulation uniquement <small>Trading réel désactivé</small></div>
+      <div className="brand"><div className="brand-mark" aria-hidden="true"><i /><i /><i /></div><b>Solana Bot</b></div>
+      <nav aria-label="Console">{nav.map(item => <button key={item.id} aria-current={page === item.id ? "page" : undefined} className={page === item.id ? "nav-item selected" : "nav-item"} onClick={() => setPage(item.id)}><span className="nav-icon" aria-hidden="true">{item.icon}</span>{item.label}</button>)}</nav>
+      <div className="sidebar-bottom"><span className="status-dot" /> Simulation uniquement</div>
     </aside>
     <main className="main">
-      <header className="topbar"><div><div className="eyebrow">CONSOLE / {nav.find(n => n.id === page)?.label.toUpperCase()}</div><h1>{nav.find(n => n.id === page)?.label}</h1></div>
-        <div className="top-actions"><div className="connection"><span className={botStatus.state === "running" ? "status-dot" : "status-dot idle"} /> {botStatus.state === "running" ? "Bot en marche" : botStatus.state === "starting" ? "Démarrage…" : botStatus.state === "stopping" ? "Arrêt…" : "Bot arrêté"}</div>{botStatus.state === "running" || botStatus.state === "starting" ? <button className="bot-stop" onClick={() => void controlBot("stop")} disabled={botStatus.state !== "running"}>■ Arrêter</button> : <button className="bot-start" onClick={() => void controlBot("start")} disabled={botStatus.state === "stopping"}>▶ Lancer le bot</button>}<button className="refresh" onClick={() => void refresh()} disabled={loading}>{loading ? "Actualisation…" : "↻ Actualiser"}</button></div>
+      <header className="topbar"><h1>{nav.find(n => n.id === page)?.label}</h1>
+        <div className="top-actions"><div className="connection" role="status"><span className={botStatus.state === "running" ? "status-dot" : "status-dot idle"} /> {botStatus.state === "running" ? "Bot en marche" : botStatus.state === "starting" ? "Démarrage…" : botStatus.state === "stopping" ? "Arrêt…" : "Bot arrêté"}</div>{botStatus.state === "running" || botStatus.state === "starting" ? <button className="bot-stop" onClick={() => void controlBot("stop")} disabled={botStatus.state !== "running"}>■ Arrêter</button> : <button className="bot-start" onClick={() => void controlBot("start")} disabled={botStatus.state === "stopping"}>▶ Lancer le bot</button>}
+          {page !== "health" && page !== "settings" && <button className="refresh" onClick={() => void refresh()} disabled={loading}>{loading ? "Actualisation…" : "↻ Actualiser"}</button>}
+        </div>
       </header>
       {error && page !== "health" && <div className="alert">Lecture impossible : {error}</div>}{botActionError && <div className="alert">{botActionError}</div>}
       {!snapshot && loading && <Empty>Chargement des données du bot…</Empty>}
       {snapshot && <>
-        {page === "overview" && <div className="content">
-          <div className="welcome"><div><div className="eyebrow">CENTRE DE CONTRÔLE</div><h2>Vue d’ensemble du bot</h2><p>Surveille la découverte de wallets et les résultats de la simulation.</p></div><div className="live-tag"><span className="status-dot" /> SNAPSHOT LOCAL</div></div>
-          <div className="metrics">
-            <Metric label="Wallets détectés" value={snapshot.counts.candidates} note="Candidats enregistrés" />
-            <Metric label="Wallets surveillés" value={snapshot.counts.trackedWallets} note={activeCount + " actifs actuellement"} />
-            <Metric label="Fills simulés" value={snapshot.counts.paperFills} note="Exécutions virtuelles" />
-            <Metric label="Positions ouvertes" value={snapshot.counts.openPositions} note="Portefeuille papier" />
+        {page === "overview" && <div className="content overview">
+          <section className="portfolio-strip" aria-labelledby="portfolio-title">
+            <div className="portfolio-summary">
+              <h2 id="portfolio-title">Portefeuille virtuel</h2>
+              <p>{botStatus.startedAt ? "Session démarrée le " + date(botStatus.startedAt) : botStatus.message}</p>
+              <button className="text-button" onClick={() => setPage("paper")}>Voir les performances →</button>
+            </div>
+            <div className="portfolio-balances">
+              {balances.length ? balances.map(([mint, raw]) => <div key={mint}>
+                <span>Solde {asset(mint)}</span><strong>{money(raw, decimals(mint))}</strong>
+              </div>) : <div><span>Solde disponible</span><strong>—</strong></div>}
+            </div>
+          </section>
+          <div className="metrics overview-metrics">
+            <Metric label="Wallets détectés" value={count.format(snapshot.counts.candidates)} note={count.format(snapshot.counts.evaluatedWallets) + " évalués"} />
+            <Metric label="Wallets actifs" value={count.format(activeCount)} note={count.format(snapshot.counts.trackedWallets) + " dans la liste de suivi"} />
+            <Metric label="Transactions observées" value={count.format(snapshot.counts.observedTrades)} note="Historique local" />
+            <Metric label="Ordres simulés" value={count.format(snapshot.counts.paperFills)} note={count.format(snapshot.counts.openPositions) + " positions ouvertes"} />
           </div>
-          <Panel title="Moteur du bot"><div className="engine-status"><div><span className={botStatus.state === "running" ? "status-dot" : "status-dot idle"} /> <b>{botStatus.message}</b><small>{botStatus.pid ? "Processus " + botStatus.pid : "Aucun processus actif"}</small></div><span className="pill gray">Paper Trading uniquement</span></div>{botLogs.length ? <div className="engine-logs">{botLogs.slice(-8).reverse().map((entry, i) => <div key={entry.at + i}><time>{new Date(entry.at).toLocaleTimeString("fr-FR")}</time><span className={entry.source === "error" ? "log-error" : ""}>{entry.message}</span></div>)}</div> : <Empty>Les journaux du moteur apparaîtront ici au démarrage.</Empty>}</Panel>
+          <div className="monitor-grid"><RunMonitor status={botStatus} telemetry={telemetry} /><EngineJournal logs={botLogs} /></div>
           <Panel title="Wallets sélectionnés" action={<button className="text-button" onClick={() => setPage("wallets")}>Voir les wallets →</button>}>
             {snapshot.watchlist.length ? <DataTable headers={["WALLET", "QUOTE", "FIABILITÉ", "TENDANCE", "ÉTAT"]}>
               {snapshot.watchlist.slice(0, 6).map((w, i) => <tr key={w.wallet + w.quoteMint}><td><span className="rank">{String(i + 1).padStart(2, "0")}</span><b className="mono">{short(w.wallet)}</b></td><td>{asset(w.quoteMint)}</td><td><span className="score">{w.reliabilityScore}<small>/100</small></span></td><td><span className={"trend " + w.trend}>{w.trend === "improving" ? "↗ En hausse" : w.trend === "declining" ? "↘ En baisse" : "→ Stable"}</span></td><td><span className={w.active ? "pill green" : "pill gray"}>{w.active ? "Actif" : "En pause"}</span></td></tr>)}
@@ -223,7 +297,7 @@ export default function App() {
         </div>}
         {page === "paper" && <div className="content">
           {!snapshot.paper ? <div className="alert">Aucun état Paper Trading trouvé. Active la simulation pour créer le portefeuille virtuel.</div> : <>
-            <div className="metrics three"><Metric label="Fills enregistrés" value={snapshot.paper.fills.length} /><Metric label="Positions ouvertes" value={snapshot.paper.positions.length} /><Metric label="Trades observés" value={snapshot.counts.observedTrades} /></div>
+            <div className="metrics three"><Metric label="Ordres simulés" value={snapshot.counts.paperFills} /><Metric label="Positions ouvertes" value={snapshot.paper.positions.length} /><Metric label="Trades observés" value={snapshot.counts.observedTrades} /></div>
             <Panel title="Évolution du P&L réalisé"><p className="muted">Courbe du résultat net cumulé par actif de cotation. Les positions non clôturées ne sont pas valorisées.</p>
               {Object.keys(snapshot.paper.performance).length ? Object.keys(snapshot.paper.performance).map(mint => <div className="chart-asset" key={mint}><h3>{asset(mint)}</h3><PnlHistoryChart fills={snapshot.paper!.fills} mint={mint} /></div>) : <Empty>Les graphiques apparaîtront après les premières ventes clôturées.</Empty>}
             </Panel>
@@ -266,15 +340,16 @@ export default function App() {
           <p className="disclaimer">Les montants sont issus du portefeuille virtuel. Aucun ordre réel n’est envoyé sur Solana.</p>
         </div>}
         {page === "activity" && <div className="content"><Panel title="Trades observés"><DataTable headers={["DATE", "SENS", "WALLET", "TOKEN", "SIGNATURE"]}>
-          {[...snapshot.trades].reverse().map((t, i) => <tr key={t.signature + i}><td>{date(t.observedAt)}</td><td><span className={"side " + t.side}>{t.side === "buy" ? "ACHAT" : "VENTE"}</span></td><td className="mono">{short(t.wallet)}</td><td className="mono">{short(t.mint)}</td><td className="mono">{short(t.signature)}</td></tr>)}
+          {snapshot.trades.map((t, i) => <tr key={t.signature + i}><td>{date(t.observedAt)}</td><td><span className={"side " + t.side}>{t.side === "buy" ? "ACHAT" : "VENTE"}</span></td><td className="mono">{short(t.wallet)}</td><td className="mono">{short(t.mint)}</td><td className="mono">{short(t.signature)}</td></tr>)}
         </DataTable>{!snapshot.trades.length && <Empty>Aucun trade enregistré.</Empty>}</Panel></div>}
-        {page === "settings" && <SettingsPage botRunning={botStatus.state !== "stopped"} />}
       </>}
+      {page === "settings" && <SettingsPage botRunning={botStatus.state !== "stopped"} />}
       {page === "health" && <div className="content">
         <div className="welcome"><div><div className="eyebrow">DIAGNOSTIC LOCAL</div><h2>Santé des données</h2><p>Vérification en lecture seule des fichiers persistants. Aucun fichier n’est corrigé ou supprimé.</p></div>
-          <button className="refresh" onClick={() => void refresh()} disabled={loading}>{loading ? "Analyse…" : "↻ Relancer le contrôle"}</button>
+          <button className="refresh" onClick={() => void refreshHealth()} disabled={healthLoading}>{healthLoading ? "Analyse…" : "↻ Relancer le contrôle"}</button>
         </div>
-        {!health ? <Empty>{error || "Chargement du rapport de santé…"}</Empty> : <>
+        {healthError && <p className="alert">{healthError}</p>}
+        {!health ? (healthLoading && <Empty>Chargement du rapport de santé…</Empty>) : <>
           <div className="metrics">
             <Metric label="Fichiers contrôlés" value={health.checkedFiles} note={health.files.length + " fichiers connus"} />
             <Metric label="Erreurs" value={health.summary.errors} note="Anomalies à examiner" />
@@ -292,7 +367,10 @@ export default function App() {
           <p className="disclaimer">Ce diagnostic ne constitue pas une validation financière des performances. Il contrôle uniquement la cohérence structurelle des données locales.</p>
         </>}
       </div>}
-      <footer><span>Solana Bot Console <b>0.3.0</b> · Contrôle local</span><span>Dernière actualisation : {updated || "—"}</span></footer>
+      <footer>
+        <span>Dernière actualisation {updated || "—"}</span>
+        <label className="auto-refresh"><input type="checkbox" checked={autoRefresh} onChange={event => setAutoRefresh(event.target.checked)} /> Actualisation automatique pendant la session</label>
+      </footer>
     </main>
   </div>;
 }
