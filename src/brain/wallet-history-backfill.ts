@@ -13,6 +13,7 @@ interface BackfillState {
 export interface WalletHistoryBackfillOptions {
   connection: Pick<Connection, "getSignaturesForAddress">;
   decoder: Pick<TransactionDecoder, "decodeWalletCandidates">;
+  loadImported?: () => Promise<string[]>;
   candidates: WalletCandidateStore;
   trades: WalletTradeStore;
   statePath?: string;
@@ -52,6 +53,7 @@ export class WalletHistoryBackfill {
   constructor(options: WalletHistoryBackfillOptions) {
     this.options = {
       ...options,
+      loadImported: options.loadImported ?? (async () => []),
       statePath: options.statePath ?? DEFAULT_STATE_PATH,
       walletsPerRun: options.walletsPerRun ?? 3,
       signaturesPerWalletRun: options.signaturesPerWalletRun ?? 20,
@@ -94,8 +96,12 @@ export class WalletHistoryBackfill {
     const visited: string[] = [];
     try {
       const candidates = new Map(this.options.candidates.list().map(candidate => [candidate.wallet, candidate]));
+      const imported = new Set(await this.options.loadImported());
+      for (const wallet of imported) {
+        if (this.canScan(wallet)) this.pending.add(wallet);
+      }
       for (const wallet of this.pending) {
-        if (!candidates.has(wallet)) this.pending.delete(wallet);
+        if (!candidates.has(wallet) && !imported.has(wallet)) this.pending.delete(wallet);
       }
       for (const wallet of candidates.keys()) {
         if (this.canScan(wallet)) this.pending.add(wallet);
@@ -103,9 +109,15 @@ export class WalletHistoryBackfill {
       while (walletsVisited < this.options.walletsPerRun && this.pending.size > 0) {
         let wallet = this.pending.values().next().value!;
         // Keep one turn in four for the oldest waiting wallet.
-        if (this.nextTurn % 4 !== 3) {
+        const unseen = Array.from(imported).find(address => this.pending.has(address) && !this.state.wallets[address]);
+        if (unseen) {
+          wallet = unseen;
+        } else if (imported.size && this.nextTurn % 4 === 0) {
+          wallet = Array.from(this.pending).find(address => imported.has(address)) ?? wallet;
+        } else if (this.nextTurn % 4 !== 3) {
           for (const candidate of this.pending) {
-            if (hasBuyAndSell(candidates.get(candidate)!)) {
+            const observed = candidates.get(candidate);
+            if (observed && hasBuyAndSell(observed)) {
               wallet = candidate;
               break;
             }

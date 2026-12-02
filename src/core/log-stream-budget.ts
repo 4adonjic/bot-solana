@@ -10,13 +10,14 @@ export class LogStreamBudget {
 
   constructor(private readonly maxWindowBytes = WINDOW_LIMIT_BYTES) {}
 
-  consume(log: Logs): boolean {
+  consume(log: Logs, reserveBytes = 0): boolean {
     // Include a margin for the subscription response envelope and slot context.
     const bytes = Buffer.byteLength(JSON.stringify(log), "utf8") + 256;
     this.receivedBytes += bytes;
-    const alreadyExhausted = this.windowBytes >= this.maxWindowBytes;
+    const limit = this.maxWindowBytes - reserveBytes;
+    const alreadyExhausted = this.windowBytes >= limit;
     this.windowBytes += bytes;
-    if (this.windowBytes < this.maxWindowBytes) return true;
+    if (this.windowBytes < limit) return true;
     if (!alreadyExhausted) this.pauses++;
     return false;
   }

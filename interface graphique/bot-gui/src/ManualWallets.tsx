@@ -28,6 +28,8 @@ function selectionReasons(wallet: WalletRanking): string[] {
 }
 
 export default function ManualWallets() {
+  const [source, setSource] = useState("");
+  const [importResult, setImportResult] = useState("");
   const [wallet, setWallet] = useState("");
   const [mode, setMode] = useState<Mode>("observe");
   const [lists, setLists] = useState<WalletLists>({ observed: [], paper: [] });
@@ -96,6 +98,27 @@ export default function ManualWallets() {
   const visibleDiagnostics = diagnostics.filter(({ item }) => !query || item.wallet.toLowerCase().includes(query) || item.quoteMint.toLowerCase().includes(query));
 
   return <>
+    <Panel title="Importer depuis Solscan">
+      <form className="manual-wallet-form" onSubmit={async event => {
+        event.preventDefault();
+        setSaving(true);
+        setImportResult("Recherche en cours…");
+        try {
+          const result = await window.botDashboard!.importSolscan(source.trim());
+          setImportResult(result.found + " adresse(s) trouvée(s) · " + result.added + " ajoutée(s) pour analyse.");
+          setSource("");
+        } catch (reason) {
+          setImportResult(reason instanceof Error ? reason.message : "Import impossible.");
+        } finally { setSaving(false); }
+      }}>
+        <label className="manual-wallet-input"><span>Lien de compte ou de token</span>
+          <input type="url" required placeholder="https://solscan.io/token/…" value={source} onChange={event => setSource(event.target.value)} />
+        </label>
+        <button className="bot-start" disabled={saving || !source.trim()}>Importer pour analyse</button>
+      </form>
+      <p className="muted">Un lien de compte ajoute une adresse. Un lien de token récupère ses dix premiers détenteurs via Solscan Pro.</p>
+      <div role="status">{importResult}</div>
+    </Panel>
     <Panel title="Ajouter un wallet manuellement">
       <form className="manual-wallet-form" onSubmit={add}>
         <label className="manual-wallet-input"><span>Adresse publique Solana</span><input value={wallet} onChange={event => setWallet(event.target.value)} placeholder="Colle l'adresse du wallet…" spellCheck={false} required /></label>

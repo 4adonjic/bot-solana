@@ -131,6 +131,7 @@ declare global {
       getHealthReport: () => Promise<HealthReport>;
       getSettings: () => Promise<DesktopSettings>;
       saveSettings: (settings: Omit<DesktopSettings, 'configured'>) => Promise<{ settings: DesktopSettings; restartRequired: boolean; botRunning: boolean }>;
+      importSolscan: (input: string) => Promise<{ found: number; added: number }>;
       getManualWallets: () => Promise<{ observed: string[]; paper: string[] }>;
       addManualWallet: (input: { wallet: string; mode: 'observe' | 'paper' }) => Promise<{ mode: 'observe' | 'paper'; wallets: string[]; restartRequired: boolean }>;
       removeManualWallet: (input: { wallet: string; mode: 'observe' | 'paper' }) => Promise<{ mode: 'observe' | 'paper'; wallets: string[]; restartRequired: boolean }>;

@@ -226,3 +226,18 @@ footer {
   .overview { gap: 14px; }
   .journal-entry summary, .journal-line { padding-inline: 10px; }
 }
+
+/* A quieter workspace with a single accent and motion limited to navigation. */
+:root { --console-bg: #101316; --console-sidebar: #111518; --console-panel: #181d21; --console-line: #30373b; --console-mint: #a4ead0; }
+.panel, .metric { background: var(--console-panel); border-radius: 16px; box-shadow: none; }
+.portfolio-strip { background: linear-gradient(110deg, #19382f, #17282a 68%, #182023); border-radius: 20px; }
+.metric strong, .portfolio-balances strong { font-variant-numeric: tabular-nums; letter-spacing: -.045em; }
+.nav-item.selected { background: #20332d; border-color: transparent; box-shadow: none; }
+:focus-visible { outline: 2px solid var(--console-mint); outline-offset: 3px; }
+@media (prefers-reduced-motion: no-preference) {
+  .content > section, .content > .metrics { animation: surface-in .24s ease-out both; }
+  .content > :nth-child(2) { animation-delay: 35ms; }
+  .nav-item, button { transition: background-color .16s ease, color .16s ease, transform .16s ease; }
+  button:active:not(:disabled) { transform: translateY(1px); }
+  @keyframes surface-in { from { opacity: 0; transform: translateY(5px); } to { opacity: 1; transform: translateY(0); } }
+}

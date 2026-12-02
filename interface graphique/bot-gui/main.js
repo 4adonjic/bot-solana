@@ -6,6 +6,8 @@ const readline = require('node:readline');
 const { loadDashboardSnapshot, auditDataDirectory } = require('./dashboard-data.cjs');
 const { readSettings, saveSettings, addObservedWallet, removeObservedWallet } = require('./settings-store.cjs');
 const { readManualWallets, addManualWallet, removeManualWallet } = require('./manual-wallet-store.cjs');
+const { discoverOwners } = require('./solscan.cjs');
+const { writeManualWallets } = require('./manual-wallet-store.cjs');
 const { readTelemetry } = require('./run-monitor.cjs');
 
 const packagedBackendRoot = path.join(process.resourcesPath, 'backend');
@@ -144,6 +146,22 @@ function createWindow() {
   });
 }
 
+let importing = false;
+ipcMain.handle('wallets:import-solscan', async (_event, input) => {
+  if (importing) throw new Error('Un import est déjà en cours.');
+  importing = true;
+  try {
+    const owners = await discoverOwners(input, process.env.SOLSCAN_API_KEY);
+    const file = path.join(dataDirectory, 'imported-wallets.json');
+    return await updateSettings(async () => {
+      const current = await readManualWallets(file);
+      const merged = [...new Set([...current, ...owners])];
+      if (merged.length > 100) throw new Error('La liste est limitée à 100 candidats importés.');
+      if (merged.length !== current.length) await writeManualWallets(file, merged);
+      return { found: owners.length, added: merged.length - current.length };
+    });
+  } finally { importing = false; }
+});
 ipcMain.handle('dashboard:get-snapshot', async () => loadDashboardSnapshot(dataDirectory));
 ipcMain.handle('health:get-report', async () => auditDataDirectory(dataDirectory));
 ipcMain.handle('settings:get', async () => readSettings(backendEnvFile));

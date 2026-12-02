@@ -2,7 +2,7 @@ import { mkdir, readFile, writeFile, rename } from "node:fs/promises";
 import { Connection, PublicKey, type Logs } from "@solana/web3.js";
 import { config } from "./config/env.js";
 import { logger } from "./core/logger.js";
-import { getRpcUsage, rateLimitedRpcFetch } from "./core/rpc-fetch.js";
+import { getRpcUsage, rateLimitedRpcFetch, withCopyPriority } from "./core/rpc-fetch.js";
 import { LOG_STREAM_WINDOW_MS, LogStreamBudget } from "./core/log-stream-budget.js";
 import { defaultRadar } from "./radar/radar.js";
 import { defaultDexRadar } from "./radar/dex-radar.js";
@@ -24,6 +24,8 @@ import { auditDataDirectory } from "./brain/data-integrity.js";
 const activeIntervals: NodeJS.Timeout[] = [];
 const activeWork = new Set<Promise<unknown>>();
 let shuttingDown = false;
+let stopPriority: (() => Promise<void>) | undefined;
+let cancelHistory: (() => void) | undefined;
 
 function track<T>(work: Promise<T>): Promise<T> {
   activeWork.add(work);
@@ -52,12 +54,13 @@ async function main(): Promise<void> {
   );
 
   const wsBudget = new LogStreamBudget();
+  let reserved = 0;
   let subscriptionPause: Promise<unknown> | undefined;
   let subscriptionsInitialized = false;
   let switchingStreams = false;
   const stopStreams = () => Promise.allSettled([defaultRadar.stop(), defaultDexRadar.stop()]);
   const allowLog = (logs: Logs) => {
-    const allowed = wsBudget.consume(logs);
+    const allowed = wsBudget.consume(logs, reserved);
     if (!allowed && !subscriptionPause && !shuttingDown) {
       logger.warn(wsBudget.usage(), "Budget WebSocket atteint : abonnements en pause jusqu’au prochain intervalle");
       subscriptionPause = track(stopStreams());
@@ -168,6 +171,16 @@ async function main(): Promise<void> {
       connection,
       decoder: defaultDecoder,
       candidates: candidateStore,
+      loadImported: async () => {
+        try {
+          const list = JSON.parse(await readFile("data/imported-wallets.json", "utf8"));
+          if (list.version !== 1 || !Array.isArray(list.wallets)) throw new Error("Liste importée invalide");
+          return list.wallets;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+          throw error;
+        }
+      },
       trades: tradeStore,
       walletsPerRun: 1,
       signaturesPerWalletRun: 5,
@@ -193,6 +206,7 @@ async function main(): Promise<void> {
           feeBps: 10,
         })
       : null;
+    let selectedAddresses: string[] = [];
     let selectedWalletKeys = new Set<string>();
     const manualPaperWallets = new Set<string>();
     const refreshManualPaperWallets = async (): Promise<void> => {
@@ -263,6 +277,7 @@ async function main(): Promise<void> {
         const selected = selectWalletsForPaperTrading(rankings);
         const persistentWatchlist = await selectionStore.sync(rankings, selected);
         const activeWallets = persistentWatchlist.filter((item) => item.active);
+        selectedAddresses = activeWallets.map(item => item.wallet);
         selectedWalletKeys = new Set(activeWallets.map((item) => walletSelectionKey(item.wallet, item.quoteMint)));
         logger.info(
           {
@@ -293,9 +308,16 @@ async function main(): Promise<void> {
         logger.error({ err: error }, "Échec du recalcul du classement des wallets");
       });
     };
+    let historyTimer: NodeJS.Timeout | undefined;
+    cancelHistory = () => clearTimeout(historyTimer);
     const runHistoryBackfill = async (): Promise<void> => {
+      let delay = 15000;
+      const before = getRpcUsage();
       try {
         const result = await historyBackfill.runBatch();
+        if (result.walletsVisited > 0) delay = 50;
+        const after = getRpcUsage();
+        if (after.rateLimited > before.rateLimited || after.queueRejected > before.queueRejected) delay = 15000;
         if (result.signaturesScanned > 0) {
           logger.info(result, "Backfill historique des wallets (lecture seule)");
           refreshAfterTrades(result.tradesInserted);
@@ -303,11 +325,12 @@ async function main(): Promise<void> {
       } catch (error) {
         logger.warn({ err: error }, "Échec d’un lot de backfill historique; reprise au prochain cycle");
       }
+      if (!shuttingDown) {
+        historyTimer = setTimeout(() => void track(runHistoryBackfill()), delay);
+        historyTimer.unref();
+      }
     };
     void track(runHistoryBackfill());
-    const historyBackfillInterval = setInterval(() => void track(runHistoryBackfill()), 15_000);
-    activeIntervals.push(historyBackfillInterval);
-    historyBackfillInterval.unref();
 
     // Reassess the full rolling 14-day window even during quiet periods.
     // This lets wallets expire out of eligibility and updates the watchlist
@@ -347,7 +370,7 @@ async function main(): Promise<void> {
     dexStatsInterval.unref();
     activeIntervals.push(dexStatsInterval);
 
-    const processDexTransaction = createConcurrencyLimiter(async ({ signature, slot }: { signature: string; slot: number }) => {
+    const handleTransaction = async ({ signature, slot }: { signature: string; slot: number }) => {
       if (shuttingDown) return;
       let candidates;
       try {
@@ -489,7 +512,45 @@ async function main(): Promise<void> {
           );
         }
       }
-    }, { maxConcurrent: 6, maxQueued: 4 });
+    };
+    const processDexTransaction = createConcurrencyLimiter(handleTransaction, { maxConcurrent: 6, maxQueued: 4 });
+    if (paperEngine) {
+      const feed = new Connection(config.rpcHttpUrl, { wsEndpoint: config.rpcWsUrl, commitment: "confirmed", fetch: rateLimitedRpcFetch });
+      const subscriptions = new Map<string, number>();
+      const processCopy = createConcurrencyLimiter(handleTransaction, { maxConcurrent: 2, maxQueued: 12 });
+      let pausedUntil = 0;
+      const remove = (wallet: string, id: number) => {
+        subscriptions.delete(wallet);
+        return track(feed.removeOnLogsListener(id).catch(error => logger.warn({ err: error }, "Retrait du suivi prioritaire incomplet")));
+      };
+      stopPriority = async () => { await Promise.all([...subscriptions].map(([wallet, id]) => remove(wallet, id))); };
+      const recent = new Set<string>();
+      const sync = () => {
+        if (shuttingDown || Date.now() < pausedUntil) return;
+        const wanted = new Set([...selectedAddresses, ...manualPaperWallets]);
+        reserved = wanted.size ? 200_000 : 0;
+        for (const [wallet, id] of subscriptions) if (!wanted.has(wallet)) void remove(wallet, id);
+        for (const wallet of wanted) {
+          if (subscriptions.has(wallet)) continue;
+          const id = feed.onLogs(new PublicKey(wallet), (logs, ctx) => {
+            if (shuttingDown || !subscriptions.has(wallet)) return;
+            if (!wsBudget.consume(logs)) {
+              pausedUntil = Date.now() + LOG_STREAM_WINDOW_MS;
+              void stopPriority?.();
+              return;
+            }
+            if (logs.err || recent.has(logs.signature)) return;
+            recent.add(logs.signature);
+            if (recent.size > 512) recent.delete(recent.values().next().value!);
+            void track(withCopyPriority(() => processCopy({ signature: logs.signature, slot: ctx.slot }))
+              .catch(error => logger.warn({ err: error }, "Signal de copie prioritaire non traité")));
+          }, "confirmed");
+          subscriptions.set(wallet, id);
+        }
+      };
+      sync();
+      activeIntervals.push(setInterval(sync, 2000));
+    }
 
     defaultDexRadar.setOnTransaction((signature, slot) => {
       if (shuttingDown) return;
@@ -520,11 +581,12 @@ let shutdownPromise: Promise<void> | undefined;
 async function shutdown(signal: string): Promise<void> {
   if (shutdownPromise) return shutdownPromise;
   shuttingDown = true;
+  cancelHistory?.();
   shutdownPromise = (async () => {
     logger.info({ signal }, "Arrêt propre du bot demandé");
     for (const interval of activeIntervals) clearInterval(interval);
     activeIntervals.length = 0;
-    const results = await Promise.allSettled([defaultRadar.stop(), defaultDexRadar.stop()]);
+    const results = await Promise.allSettled([defaultRadar.stop(), defaultDexRadar.stop(), stopPriority?.()]);
     await Promise.allSettled([...activeWork]);
     const failures = results.filter((result) => result.status === "rejected");
     if (failures.length > 0) logger.error({ failures: failures.length }, "Certaines ressources n'ont pas pu être arrêtées proprement");

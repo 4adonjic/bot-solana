@@ -5,6 +5,7 @@ contextBridge.exposeInMainWorld('botDashboard', Object.freeze({
   getHealthReport: () => ipcRenderer.invoke('health:get-report'),
   getSettings: () => ipcRenderer.invoke('settings:get'),
   saveSettings: settings => ipcRenderer.invoke('settings:save', settings),
+  importSolscan: input => ipcRenderer.invoke('wallets:import-solscan', input),
   getManualWallets: () => ipcRenderer.invoke('wallets:get-manual'),
   addManualWallet: input => ipcRenderer.invoke('wallets:add-manual', input),
   removeManualWallet: input => ipcRenderer.invoke('wallets:remove-manual', input),
