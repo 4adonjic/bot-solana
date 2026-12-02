@@ -5,6 +5,7 @@ import { createRateLimitedRpcFetch, getRpcCreditCost, withCopyPriority } from ".
 test("counts ordinary and archival RPCs at one credit, plus ten per holder lookup", () => {
   assert.equal(getRpcCreditCost(JSON.stringify({ method: "getTransaction" })), 1);
   assert.equal(getRpcCreditCost(JSON.stringify({ method: "getSignaturesForAddress" })), 1);
+  assert.equal(getRpcCreditCost(JSON.stringify({ method: "getProgramAccountsV2" })), 10);
   assert.equal(getRpcCreditCost(JSON.stringify([
     { method: "getProgramAccounts" },
     { method: "getAccountInfo" },

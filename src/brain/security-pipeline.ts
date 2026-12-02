@@ -23,6 +23,7 @@ export interface TokenSecurityReport {
 export async function analyzeTokenSecurity(
   connection: Connection,
   mint: string,
+  requestHolderPage?: typeof fetch,
 ): Promise<TokenSecurityReport> {
   const [authorities, liquidity] = await Promise.allSettled([
     fetchMintAuthorities(connection, mint),
@@ -37,7 +38,7 @@ export async function analyzeTokenSecurity(
     const tokenProgram = authorities.value.tokenProgram;
     if (tokenProgram) {
       try {
-        Object.assign(snapshot, await fetchHolderStats(connection, mint, tokenProgram));
+        Object.assign(snapshot, await fetchHolderStats(connection, mint, tokenProgram, requestHolderPage));
       } catch (error) {
         sourceErrors.push(`Holders: ${errorMessage(error)}`);
       }

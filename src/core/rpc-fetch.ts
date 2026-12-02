@@ -9,7 +9,7 @@ export function getRpcCreditCost(body: RequestInit["body"]): number {
   if (typeof body !== "string") return 1;
   const parsed = JSON.parse(body) as { method?: string } | { method?: string }[];
   const requests = Array.isArray(parsed) ? parsed : [parsed];
-  return Math.max(1, requests.reduce((cost, request) => cost + (request.method === "getProgramAccounts" ? 10 : 1), 0));
+  return Math.max(1, requests.reduce((cost, request) => cost + ((request.method === "getProgramAccounts" || request.method === "getProgramAccountsV2") ? 10 : 1), 0));
 }
 
 export function createRateLimitedRpcFetch(fetchRequest: typeof fetch, creditIntervalMs = CREDIT_INTERVAL_MS) {
@@ -35,6 +35,7 @@ export function createRateLimitedRpcFetch(fetchRequest: typeof fetch, creditInte
   const usage = { requests: 0, estimatedCredits: 0, rateLimited: 0, queueRejected: 0 };
 
   const pacedFetch: typeof fetch = async (input, init) => {
+    init?.signal?.throwIfAborted();
     if (waiting >= MAX_WAITING_REQUESTS + (priority.getStore() ? 4 : 0)) {
       usage.queueRejected++;
       throw new Error("RPC request queue is full");
@@ -47,6 +48,7 @@ export function createRateLimitedRpcFetch(fetchRequest: typeof fetch, creditInte
       schedule();
     });
 
+    init?.signal?.throwIfAborted();
     const timeout = AbortSignal.timeout(RPC_TIMEOUT_MS);
     const signal = init?.signal ? AbortSignal.any([init.signal, timeout]) : timeout;
     usage.requests++;

@@ -21,7 +21,16 @@ function readTelemetry(message) {
     websocketPauses: ws?.pauses,
   };
   return Object.values(counters).every(value => Number.isSafeInteger(value) && value >= 0) &&
-    counters.at <= 8_640_000_000_000_000 ? counters : null;
+    counters.at <= 8_640_000_000_000_000 ? addPaperRefusals(counters, event.paperRefusals) : null;
+}
+
+function addPaperRefusals(counters, values) {
+  if (!values) return counters;
+  const { missingData, liquidity, security, simulator } = values;
+  if ([missingData, liquidity, security, simulator].every(value => Number.isSafeInteger(value) && value >= 0)) {
+    counters.paperRefusals = { missingData, liquidity, security, simulator };
+  }
+  return counters;
 }
 
 module.exports = { readTelemetry };

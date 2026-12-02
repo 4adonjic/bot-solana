@@ -123,6 +123,7 @@ export interface BotTelemetry {
   httpQueueRejected: number;
   websocketCredits: number;
   websocketPauses: number;
+  paperRefusals?: { missingData: number; liquidity: number; security: number; simulator: number };
 }
 declare global {
   interface Window {

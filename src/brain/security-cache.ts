@@ -1,4 +1,5 @@
-export interface SecurityCacheOptions {
+export interface SecurityCacheOptions<T = unknown> {
+  resultTtlMs?: (value: T) => number;
   ttlMs?: number;
   maxEntries?: number;
   now?: () => number;
@@ -15,7 +16,7 @@ interface CacheEntry<T> {
  */
 export function createSecurityAnalysisCache<T>(
   analyze: (mint: string) => Promise<T>,
-  options: SecurityCacheOptions = {},
+  options: SecurityCacheOptions<T> = {},
 ): (mint: string) => Promise<T> {
   const ttlMs = options.ttlMs ?? 60_000;
   const maxEntries = options.maxEntries ?? 500;
@@ -60,8 +61,8 @@ export function createSecurityAnalysisCache<T>(
     entries.set(mint, entry);
 
     entry.promise.then(
-      () => {
-        if (entries.get(mint) === entry) entry.expiresAt = now() + ttlMs;
+      value => {
+        if (entries.get(mint) === entry) entry.expiresAt = now() + (options.resultTtlMs?.(value) ?? ttlMs);
       },
       () => {
         if (entries.get(mint) === entry) entries.delete(mint);

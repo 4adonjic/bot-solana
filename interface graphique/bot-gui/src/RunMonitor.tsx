@@ -40,6 +40,15 @@ export function RunMonitor({ status, telemetry }: { status: BotStatus; telemetry
         <div><dt>Réponses HTTP 429 / requêtes</dt><dd className={sample.httpRateLimited ? "run-warning" : ""}>{formatNumber(sample.httpRateLimited)} / {formatNumber(sample.httpRequests)}</dd></div>
         <div><dt>Rejets de la file RPC</dt><dd className={sample.httpQueueRejected ? "run-warning" : ""}>{formatNumber(sample.httpQueueRejected)}</dd></div>
       </dl>
+      {sample.paperRefusals && <>
+        <h3>Refus Paper depuis le démarrage</h3>
+        <dl className="run-details">
+          <div><dt>Données manquantes</dt><dd>{formatNumber(sample.paperRefusals.missingData)}</dd></div>
+          <div><dt>Liquidité insuffisante</dt><dd>{formatNumber(sample.paperRefusals.liquidity)}</dd></div>
+          <div><dt>Risque du token</dt><dd>{formatNumber(sample.paperRefusals.security)}</dd></div>
+          <div><dt>Règles de simulation ou cotation</dt><dd>{formatNumber(sample.paperRefusals.simulator)}</dd></div>
+        </dl>
+      </>}
     </>}
   </section>;
 }

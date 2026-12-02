@@ -36,14 +36,16 @@ function track<T>(work: Promise<T>): Promise<T> {
 
 async function main(): Promise<void> {
   const connection = new Connection(config.rpcHttpUrl, { commitment: "confirmed", fetch: rateLimitedRpcFetch });
+  const rpcHostname = new URL(config.rpcHttpUrl).hostname;
+  const holderPageFetch = /(^|\.)(helius-rpc\.com|helius\.xyz)$/.test(rpcHostname) ? rateLimitedRpcFetch : undefined;
   const analyzeLimitedSecurity = createConcurrencyLimiter(
-    (mint: string) => analyzeTokenSecurity(connection, mint),
+    (mint: string) => analyzeTokenSecurity(connection, mint, holderPageFetch),
     { maxConcurrent: 2, maxQueued: 100 },
   );
   // Cache first: duplicate mints share one promise before entering the queue.
   const analyzeCachedSecurity = createSecurityAnalysisCache(
     analyzeLimitedSecurity,
-    { ttlMs: 60_000, maxEntries: 500 },
+    { resultTtlMs: report => report.assessment.missingChecks.length ? 10_000 : 60_000, maxEntries: 500 },
   );
 
   const version = await connection.getVersion();
@@ -310,11 +312,14 @@ async function main(): Promise<void> {
     };
     let historyTimer: NodeJS.Timeout | undefined;
     cancelHistory = () => clearTimeout(historyTimer);
+    let pendingCopies = 0;
+    let droppedCopies = 0;
+    const paperRefusals = { missingData: 0, liquidity: 0, security: 0, simulator: 0 };
     const runHistoryBackfill = async (): Promise<void> => {
       let delay = 15000;
       const before = getRpcUsage();
       try {
-        const result = await historyBackfill.runBatch();
+        const result = pendingCopies >= 4 ? { walletsVisited: 0, signaturesScanned: 0, tradesInserted: 0 } : await historyBackfill.runBatch();
         if (result.walletsVisited > 0) delay = 50;
         const after = getRpcUsage();
         if (after.rateLimited > before.rateLimited || after.queueRejected > before.queueRejected) delay = 15000;
@@ -356,6 +361,10 @@ async function main(): Promise<void> {
       candidateTrades: 0,
     };
     const dexStatsInterval = setInterval(() => {
+      if (droppedCopies) {
+        logger.warn({ droppedCopies, pendingCopies }, "File de copie pleine : signaux écartés sur les 15 dernières secondes");
+        droppedCopies = 0;
+      }
       const snapshot = { ...dexStats };
       dexStats.eventsReceived = 0;
       dexStats.sampledOut = 0;
@@ -363,7 +372,7 @@ async function main(): Promise<void> {
       dexStats.decodeErrors = 0;
       dexStats.transactionsDecoded = 0;
       dexStats.candidateTrades = 0;
-      logger.info({ ...snapshot, rpcSinceStartup: getRpcUsage(), webSocketSinceStartup: wsBudget.usage(),
+      logger.info({ ...snapshot, paperRefusals, rpcSinceStartup: getRpcUsage(), webSocketSinceStartup: wsBudget.usage(),
         rssMiB: Math.round(process.memoryUsage.rss() / 2 ** 20) },
         "Statistiques du flux DEX (intervalle de 15 secondes)");
     }, 15_000);
@@ -434,11 +443,16 @@ async function main(): Promise<void> {
               );
             } else {
               const security = await analyzeCachedSecurity(candidate.mint);
+              const { liquidityUsd } = security.snapshot;
               if (
                 security.assessment.decision !== "allow" ||
-                typeof security.snapshot.liquidityUsd !== "number" ||
-                security.snapshot.liquidityUsd < 20_000
+                typeof liquidityUsd !== "number" ||
+                liquidityUsd < 20_000
               ) {
+                if (typeof liquidityUsd === "number" && liquidityUsd < 20_000) paperRefusals.liquidity++;
+                else if (security.assessment.decision === "reject") paperRefusals.security++;
+                else if (security.assessment.missingChecks.length || typeof liquidityUsd !== "number") paperRefusals.missingData++;
+                else paperRefusals.security++;
                 logger.info(
                   {
                     wallet: candidate.wallet,
@@ -448,6 +462,7 @@ async function main(): Promise<void> {
                     liquidityUsd: security.snapshot.liquidityUsd,
                     minimumLiquidityUsd: 20_000,
                     missingChecks: security.assessment.missingChecks,
+                    reasons: security.assessment.reasons,
                   },
                   "Paper Trading ignoré : sécurité ou liquidité minimale non validée (même pour les wallets forcés manuellement)",
                 );
@@ -474,6 +489,7 @@ async function main(): Promise<void> {
                     "ORDRE SIMULÉ exécuté (aucune transaction réelle)",
                   );
                 } else {
+                  paperRefusals.simulator++;
                   logger.debug(
                     { wallet: candidate.wallet, mint: candidate.mint, side: candidate.side, reason: paperResult.reason },
                     "Ordre Paper Trading non exécuté",
@@ -524,6 +540,10 @@ async function main(): Promise<void> {
         return track(feed.removeOnLogsListener(id).catch(error => logger.warn({ err: error }, "Retrait du suivi prioritaire incomplet")));
       };
       stopPriority = async () => { await Promise.all([...subscriptions].map(([wallet, id]) => remove(wallet, id))); };
+      // Only skip transactions whose complete invocation trace contains exclusively
+      // infrastructure programs. Unknown programs can still represent a swap.
+      const infrastructure = new Set(["11111111111111111111111111111111", "ComputeBudget111111111111111111111111111111",
+        "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA", "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"]);
       const recent = new Set<string>();
       const sync = () => {
         if (shuttingDown || Date.now() < pausedUntil) return;
@@ -540,10 +560,16 @@ async function main(): Promise<void> {
               return;
             }
             if (logs.err || recent.has(logs.signature)) return;
+            const programs = logs.logs.flatMap(line => /^Program (\w+) invoke \[\d+\]$/.exec(line)?.[1] ?? []);
+            if (programs.length && programs.every(program => infrastructure.has(program)) &&
+                !logs.logs.some(line => /truncated/i.test(line))) return;
+            if (pendingCopies >= 14) { droppedCopies++; return; }
+            pendingCopies++;
             recent.add(logs.signature);
             if (recent.size > 512) recent.delete(recent.values().next().value!);
             void track(withCopyPriority(() => processCopy({ signature: logs.signature, slot: ctx.slot }))
-              .catch(error => logger.warn({ err: error }, "Signal de copie prioritaire non traité")));
+              .catch(error => logger.warn({ err: error }, "Signal de copie prioritaire non traité"))
+              .finally(() => { pendingCopies--; }));
           }, "confirmed");
           subscriptions.set(wallet, id);
         }
@@ -556,7 +582,7 @@ async function main(): Promise<void> {
       if (shuttingDown) return;
       dexStats.eventsReceived += 1;
       const now = performance.now();
-      if (now < nextDexDecodeAt) {
+      if (pendingCopies >= 4 || now < nextDexDecodeAt) {
         dexStats.sampledOut += 1;
         return;
       }

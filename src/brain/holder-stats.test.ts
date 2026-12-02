@@ -89,3 +89,32 @@ test("queries only the requested token program and slices the owner and amount b
   });
   assert.equal(stats.holderCount, 1);
 });
+
+test("combines holders from short pages until the last cursor", async () => {
+  const mint = wallet("mint").toBase58();
+  const connection = { rpcEndpoint: "https://rpc.example.test", getTokenSupply: async () => ({ value: { amount: "1000" } }) } as unknown as Parameters<typeof fetchHolderStats>[0];
+  const makeRow = (amount: bigint, address: PublicKey) => {
+    const { account } = tokenAccount(wallet("owner"), amount) as { account: { data: Buffer } };
+    return { pubkey: address.toBase58(), account: { data: [account.data.toString("base64"), "base64"] } };
+  };
+  const cursors = [undefined, "next", "end"];
+  let calls = 0;
+  const stats = await fetchHolderStats(connection, mint, "spl-token", async (_input, options) => {
+    const query = JSON.parse(String(options?.body));
+    assert.equal(query.method, "getProgramAccountsV2");
+    assert.equal(query.params[1].paginationKey, cursors[calls]);
+    const pages = [[makeRow(350n, wallet("a"))], [makeRow(650n, wallet("b"))], []];
+    const accounts = pages[calls++];
+    return Response.json({ result: { accounts, paginationKey: cursors[calls] ?? null } });
+  });
+  assert.equal(calls, 3);
+  assert.deepEqual(stats, { holderCount: 1, top10HolderPercent: 100, programControlledPercent: 0 });
+});
+
+test("incomplete pagination cannot produce holder statistics", async () => {
+  const connection = { rpcEndpoint: "https://rpc.example.test", getTokenSupply: async () => ({ value: { amount: "1000" } }) } as unknown as Parameters<typeof fetchHolderStats>[0];
+  let calls = 0;
+  await assert.rejects(fetchHolderStats(connection, wallet("mint").toBase58(), "spl-token", async () =>
+    Response.json({ result: { accounts: [], paginationKey: "page-" + ++calls } })), /page budget/);
+  assert.equal(calls, 4);
+});
